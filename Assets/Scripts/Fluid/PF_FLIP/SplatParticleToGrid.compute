@@ -97,6 +97,11 @@ void ClearGridWeight(uint3 id : SV_DispatchThreadID)
 // segmented reduction to fold same-cell lanes before atomics.
 // ============================================================
 #define SCALER 2048.0
+// Velocity planes accumulate MASS-weighted sums (water x1000): at SCALER
+// 2048 a summed |v| of ~128 wraps int32, so those three planes use their
+// own coarser fixed scale (weight planes stay at SCALER — their range is
+// tiny). Normalize decodes each side with its own constant.
+#define VSCALER 256.0
 #define SPLAT_SIZE 128
 
 // 10*10*10 cells * 7 planes (vel.xyz, weight.xyz, density)
@@ -200,8 +205,17 @@ void ScatterParticleToSharedBlock(Particle p, int3 coordMin)
             wCentre[o3.x].x  * wStagger[o3.y].y * wCentre[o3.z].z,
             wCentre[o3.x].x  * wCentre[o3.y].y  * wStagger[o3.z].z);
 
-        float3 warp_velocity_sum = weights * vel;
-        float3 warp_weight_sum = weights;
+        // One-fluid momentum weighting: the cell velocity is the MASS-
+        // weighted particle average (water 1000 : air 1), not the plain
+        // count average. A phase-blind average lets air particles drag
+        // interface water at full strength — tangential (shear) coupling is
+        // entirely defined by the transfer operators, since pressure only
+        // projects the normal direction. Deliberate divergence from the CPU
+        // reference, which is phase-blind here (user diagnosis 2026-09-07:
+        // air cannot blow water particles around).
+        const float mass = UnpackPhase(p.packedPosition.y) ? 1000.0 : 1.0;
+        float3 warp_velocity_sum = mass * weights * vel;
+        float3 warp_weight_sum = mass * weights;
 
         // density kernel is NOT separable - evaluate poly6 on the centred
         // distance to this tap (same as GPU_FLIP's pos - cellCenter, but in
@@ -230,9 +244,9 @@ void ScatterParticleToSharedBlock(Particle p, int3 coordMin)
 
         if (is_boundary && is_valid)
         {
-            InterlockedAdd(g_dataSum[index + 0 * 1000], (int)round(warp_velocity_sum.x * SCALER));
-            InterlockedAdd(g_dataSum[index + 1 * 1000], (int)round(warp_velocity_sum.y * SCALER));
-            InterlockedAdd(g_dataSum[index + 2 * 1000], (int)round(warp_velocity_sum.z * SCALER));
+            InterlockedAdd(g_dataSum[index + 0 * 1000], (int)round(warp_velocity_sum.x * VSCALER));
+            InterlockedAdd(g_dataSum[index + 1 * 1000], (int)round(warp_velocity_sum.y * VSCALER));
+            InterlockedAdd(g_dataSum[index + 2 * 1000], (int)round(warp_velocity_sum.z * VSCALER));
             InterlockedAdd(g_dataSum[index + 3 * 1000], (int)round(warp_weight_sum.x * SCALER));
             InterlockedAdd(g_dataSum[index + 4 * 1000], (int)round(warp_weight_sum.y * SCALER));
             InterlockedAdd(g_dataSum[index + 5 * 1000], (int)round(warp_weight_sum.z * SCALER));
@@ -322,7 +336,7 @@ void Normalize(uint3 id : SV_DispatchThreadID)
     float3 velocity = float3(
         _WeightsSumR[idx + 0 * _NumCells],
         _WeightsSumR[idx + 1 * _NumCells],
-        _WeightsSumR[idx + 2 * _NumCells]) / SCALER;
+        _WeightsSumR[idx + 2 * _NumCells]) / VSCALER;
     float4 weights = float4(
         _WeightsSumR[idx + 3 * _NumCells],
         _WeightsSumR[idx + 4 * _NumCells],

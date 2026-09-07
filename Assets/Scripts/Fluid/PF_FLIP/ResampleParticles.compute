@@ -384,7 +384,9 @@ void ResampleParticles (uint3 id : SV_DispatchThreadID)
                 selectedPos = tryPos;
             }
         }
-        float3 v = SampleGrid(selectedPos, _VelocityR);
+        // spawned particles start on their phase's velocity (mass-weighted
+        // sample, consistent with G2P)
+        float3 v = SampleGridMassWeighted(selectedPos, _VelocityR, _GridPhaseR);
         int p = range.x + existCount;
         Particle pa;
         // Spawned particles inherit the cell's phase, not the spawner's

@@ -1,7 +1,6 @@
 #include "PF_FlipUtils.hlsl"
 
 #pragma kernel CalcDivergence
-#pragma kernel Projection
 #pragma kernel UpdateVelocity
 #pragma kernel Vorticity
 #pragma kernel EnhanceVorticity
@@ -11,16 +10,12 @@ Texture3D<uint> _GridTypesR;
 Texture3D<float4> _VelocityR;
 RWTexture3D<float4> _VelocityW;
 
-Texture3D<float> _DivergenceR;
 RWTexture3D<float> _DivergenceW;
 
 Texture3D<float> _PressureR;
-RWTexture3D<float> _PressureW;
 
 // variable-coefficient row: x = diagonal, yzw = face mobilities (-x/-y/-z)
 Texture3D<float4> _CoefficientsR;
-
-float _Damping;
 
 [numthreads(GROUP_THREADS_D3)]
 void CalcDivergence (uint3 id : SV_DispatchThreadID)
@@ -42,33 +37,6 @@ void CalcDivergence (uint3 id : SV_DispatchThreadID)
     }
 
     _DivergenceW[id] = divergence;
-}
-
-[numthreads(GROUP_THREADS_D3)]
-void Projection (uint3 id : SV_DispatchThreadID)
-{
-    const uint grid_types = _GridTypesR[id];
-    float pressure = 0;
-
-    if (IsFluidCell(GetMyType(grid_types)))
-    {
-        // project using Jacobi iterations
-        uint3 id_xp = IsSolidCell(GetXPrevType(grid_types)) ? id : id + int3(-1,  0,  0);
-        uint3 id_xn = IsSolidCell(GetXNextType(grid_types)) ? id : id + int3( 1,  0,  0);
-        uint3 id_yp = IsSolidCell(GetYPrevType(grid_types)) ? id : id + int3( 0, -1,  0);
-        uint3 id_yn = IsSolidCell(GetYNextType(grid_types)) ? id : id + int3( 0,  1,  0);
-        uint3 id_zp = IsSolidCell(GetZPrevType(grid_types)) ? id : id + int3( 0,  0, -1);
-        uint3 id_zn = IsSolidCell(GetZNextType(grid_types)) ? id : id + int3( 0,  0,  1);
-        
-        float oldPressure = _PressureR[id];
-
-        float newPressure = -1.0 / 6.0 * (_CellSize * _CellSize * _DivergenceR[id] - 
-            (_PressureR[id_xp] + _PressureR[id_xn] + _PressureR[id_yp] + _PressureR[id_yn] + _PressureR[id_zp] + _PressureR[id_zn]));
-        
-        pressure = lerp(oldPressure, newPressure, _Damping);
-    }
-
-    _PressureW[id] = pressure;
 }
 
 [numthreads(GROUP_THREADS_D3)]

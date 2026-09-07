@@ -291,4 +291,48 @@ inline float3 SampleGrid(float3 pos, Texture3D<float4> gridData)
         gridData.SampleLevel(my_linear_clamp_sampler, (pos * _InvCellSize + float3(0, 0, 0.5f)) / _GridSize, 0).z);
 }
 
+// Mass-weighted (one-fluid) sample: trilinear taps weighted by the CELL
+// phase density (water 1000 : air 1). Pressure projection only couples the
+// phases in the normal direction — the tangential (shear) coupling is
+// entirely defined by the transfer operators, and a phase-blind bilinear
+// sample hands air velocity to interface water particles at full strength.
+// With mass weighting the heavy phase dominates any mixed footprint: water
+// particles read the water velocity (air cannot blow them around), and air
+// particles near the surface correctly follow the water instead. The sample
+// is particle-phase-independent — the weighted field itself carries the mix.
+inline float SampleAxisMassWeighted(float3 pos, int axis, Texture3D<float4> gridData, Texture3D<uint> gridPhase)
+{
+    float3 offset = 0;
+    offset[axis] = 0.5f;
+    // staggered face position in cell units, matching SampleGrid's hardware
+    // bilinear coordinates (tap pair straddles floor(uvw - 0.5))
+    const float3 uvw = pos * _InvCellSize + offset;
+    const int3 lo = clamp((int3)floor(uvw - 0.5f), 0, _GridSize - 2);
+    const float3 f = saturate(uvw - 0.5f - (float3)lo);
+
+    float num = 0;
+    float den = 0;
+    [unroll]
+    for (int dz = 0; dz < 2; ++dz)
+    [unroll]
+    for (int dy = 0; dy < 2; ++dy)
+    [unroll]
+    for (int dx = 0; dx < 2; ++dx)
+    {
+        const int3 c = lo + int3(dx, dy, dz);
+        const float w = (dx ? f.x : 1 - f.x) * (dy ? f.y : 1 - f.y) * (dz ? f.z : 1 - f.z);
+        const float rho = CellIsWater(gridPhase[c]) ? 1000.0 : 1.0;
+        num += w * rho * gridData[c][axis];
+        den += w * rho;
+    }
+    return num / den;
+}
+
+inline float3 SampleGridMassWeighted(float3 pos, Texture3D<float4> gridData, Texture3D<uint> gridPhase)
+{
+    return float3(SampleAxisMassWeighted(pos, 0, gridData, gridPhase),
+                  SampleAxisMassWeighted(pos, 1, gridData, gridPhase),
+                  SampleAxisMassWeighted(pos, 2, gridData, gridPhase));
+}
+
 #endif // FLIP_UTILS_HLSL

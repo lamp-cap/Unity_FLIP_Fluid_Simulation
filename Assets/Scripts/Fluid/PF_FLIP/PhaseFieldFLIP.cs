@@ -29,10 +29,13 @@ public class PhaseFieldFLIP : MonoBehaviour
     public ComputeShader mcCs;
     public ComputeShader solverCs;
 
-    [Range(0.5f, 1)]
-    public float damping = 0.6667f;
     [Range(0, 1)]
     public float flipness;
+    // air's kinematic viscosity is ~15x water's — air eddies should
+    // dissipate faster, so G2P blends more PIC into air particles.
+    // `flipness` stays the water side (keeps its serialized value)
+    [Range(0, 1)]
+    public float airFlipness = 0.9f;
     [Range(0f, 5f)] 
     public float mouseForce = 1;
     [Range(0f, 5f)] 
@@ -117,7 +120,6 @@ public class PhaseFieldFLIP : MonoBehaviour
     private int _kernelSplatForce;
 
     private int _kernelDivergence;
-    private int _kernelProject;
     private int _kernelUpdateVelocity;
     private int _kernelG2P;
     private int _kernelAdvection;
@@ -217,7 +219,6 @@ public class PhaseFieldFLIP : MonoBehaviour
         _kernelFinalDistance = JFACs.FindKernel("FinalDistance");
         
         _kernelDivergence = projectionCs.FindKernel("CalcDivergence");
-        _kernelProject = projectionCs.FindKernel("Projection");
         _kernelUpdateVelocity = projectionCs.FindKernel("UpdateVelocity");
         
         _kernelG2P = G2PCs.FindKernel("G2P");
@@ -671,7 +672,6 @@ public class PhaseFieldFLIP : MonoBehaviour
     {
         var cs = projectionCs;
         SetParams(cmd, cs);
-        cmd.SetComputeFloatParam(cs, "_Damping", damping);
 
         int kernel = _kernelDivergence;
         
@@ -695,6 +695,7 @@ public class PhaseFieldFLIP : MonoBehaviour
         var cs = G2PCs;
         SetParams(cmd, cs);
         cmd.SetComputeFloatParam(cs, "_Flipness", flipness);
+        cmd.SetComputeFloatParam(cs, "_AirFlipness", airFlipness);
         int kernel = _kernelG2P;
         cmd.SetComputeBufferParam(cs, kernel, "_CounterR", _counterBuffer);
         cmd.SetComputeTextureParam(cs, kernel, "_VelocityR", _gridVelocity);
@@ -707,6 +708,7 @@ public class PhaseFieldFLIP : MonoBehaviour
         kernel = _kernelAdvection;
         cmd.SetComputeBufferParam(cs, kernel, "_CounterR", _counterBuffer);
         cmd.SetComputeTextureParam(cs, kernel, "_VelocityR", _gridVelocity);
+        cmd.SetComputeTextureParam(cs, kernel, "_GridPhaseR", _gridPhase);
         cmd.SetComputeBufferParam(cs, kernel, "_Particles", _particles.Read);
         cmd.DispatchCompute(cs, kernel, _pGroupThreadsX, 1, 1);
         

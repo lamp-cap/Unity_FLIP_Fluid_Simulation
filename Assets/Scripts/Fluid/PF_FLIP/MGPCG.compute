@@ -163,7 +163,7 @@ void Prolongate (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
         int3 coordF = blockBase + localCoord;
         
         float4 a = _af[coordF];
-        if (!IsActive(a.x)) return;
+        if (!IsActive(a.x)) continue;
         _efW[coordF] += _ecR[coordF >> 1] * 2;
     }
 }
@@ -308,7 +308,10 @@ void Laplace (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
         
         float4 aFine = _coefficients[coord];
         if (!IsActive(aFine.x)) 
+        {
+            _Ap[coord] = 0;
             continue;
+        }
 
         float ac;
         float sum = NeighborSum(_p, _coefficients, coord, aFine, ac);

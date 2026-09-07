@@ -22,7 +22,10 @@ Texture3D<uint> _GridPhaseR;
 
 float3 _Gravity;
 
-float _Flipness;
+// Per-phase FLIP/PIC blend: air's kinematic viscosity (~15x water's) means
+// air eddies should decay faster — the air side blends more PIC in
+float _Flipness;      // water
+float _AirFlipness;   // air
 
 inline float3 WorldPosToGrid(const float3 pos)
 {
@@ -47,8 +50,11 @@ void G2P (uint3 id : SV_DispatchThreadID)
     float3 pos = DecodePosition(p.packedPosition);
     const uint phase = UnpackPhase(p.packedPosition.y);
 
-    const float3 origin_vel = SampleGrid(pos, _VelocityOldR);
-    const float3 vel = SampleGrid(pos, _VelocityR);
+    // both samples use the mass-weighted sampler: the FLIP delta must come
+    // from one consistent operator, and an unweighted interface sample hands
+    // air-cell velocity to water particles (see SampleAxisMassWeighted)
+    const float3 origin_vel = SampleGridMassWeighted(pos, _VelocityOldR, _GridPhaseR);
+    const float3 vel = SampleGridMassWeighted(pos, _VelocityR, _GridPhaseR);
 
     const float3 pic_vel = vel;
 
@@ -88,7 +94,8 @@ void G2P (uint3 id : SV_DispatchThreadID)
 
     const float3 flip_vel = DecodeVelocity(p.packedVelocity) + (vel - origin_vel);
 
-    p.packedVelocity = EncodeVelocity(lerp(pic_vel, flip_vel, _Flipness));
+    const float flipness = phase ? _Flipness : _AirFlipness;
+    p.packedVelocity = EncodeVelocity(lerp(pic_vel, flip_vel, flipness));
     _Particles[p_id] = p;
 }
 
@@ -125,10 +132,11 @@ void Advection (uint3 id : SV_DispatchThreadID)
     {
         // https://en.wikipedia.org/wiki/List_of_Runge-Kutta_methods
         #if defined(USE_RK3)
-        // advect using RK3 (Ralston's third-order method)
-        const float3 k1 = SampleGrid(pos, _VelocityR);
-        const float3 k2 = SampleGrid(pos + 0.5f * _DeltaTime * k1, _VelocityR);
-        const float3 k3 = SampleGrid(pos + 0.75f * _DeltaTime * k2, _VelocityR);
+        // advect using RK3 (Ralston's third-order method); mass-weighted so
+        // interface particles trace their own phase's velocity, not the air's
+        const float3 k1 = SampleGridMassWeighted(pos, _VelocityR, _GridPhaseR);
+        const float3 k2 = SampleGridMassWeighted(pos + 0.5f * _DeltaTime * k1, _VelocityR, _GridPhaseR);
+        const float3 k3 = SampleGridMassWeighted(pos + 0.75f * _DeltaTime * k2, _VelocityR, _GridPhaseR);
         const float3 velocity = 2.0f / 9.0f * k1 + 1.0f / 3.0f * k2 + 4.0f / 9.0f * k3;
         #elif defined(USE_RK2)
         // advect using RK2 (Explicit midpoint method)
