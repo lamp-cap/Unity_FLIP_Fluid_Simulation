@@ -6,8 +6,11 @@
 #pragma kernel Prolongate
 #pragma kernel SymmetricSmooth
 #pragma kernel Dot
+#pragma kernel DotFinal
 #pragma kernel Laplace
-#pragma kernel UpdateV
+#pragma kernel UpdateVR
+#pragma kernel UpdateP
+#pragma kernel Residual
 
 Texture3D<float4> _coefficients;
 Texture3D<float> _b;
@@ -91,8 +94,12 @@ RWTexture3D<float> _ecW;
 Texture3D<float> _efR;
 RWTexture3D<float> _efW;
 
-StructuredBuffer<uint> _counterR; // 0: rz_old  1: pAp
-RWStructuredBuffer<uint> _counterW; // 0: rz_old  1: pAp
+// PCG scalars: 0 / 2 ping-pong between rz and rz_new, 1 = pAp. Floats — the
+// CG products here are negative (the discrete operator is negative
+// semidefinite), so the old uint fixed-point accumulation silently dropped
+// every negative partial sum.
+StructuredBuffer<float> _counterR;
+RWStructuredBuffer<float> _counterW;
 
 inline float NeighborSum(Texture3D<float> x, Texture3D<float4> a,uint3 coord, float4 ac, out float ace)
 {
@@ -251,83 +258,239 @@ void SymmetricSmooth (uint3 id : SV_DispatchThreadID)
     }
     _x[id] = g_x[id.x][id.y][id.z];
 
-    // Reset the two dot-product accumulators for the CG steps that follow.
-    // Guarding on id.x alone let all 64 threads sharing an id.x write the same
-    // slot; scope it to one thread of the group.
-    if (all(id == uint3(0, 0, 0)))
-    {
-        _counterW[0] = 0;
-        _counterW[1] = 0;
-    }
+    // No counter reset here: DotFinal *stores* its result, so the CG slots
+    // never need pre-clearing. Zeroing them from inside the V-cycle would also
+    // clobber rz_old while the update step that consumes it is still pending.
 }
 
 Texture3D<float> _lhs;
 Texture3D<float> _rhs;
 
-#define SCALER 4096.0
+// Two-stage dot product.
+//   Dot:      8^3 block -> one float. Warp reduction, then a 4-entry LDS
+//             reduction; no atomics and no fixed point, so signs and
+//             magnitude are exact. Writes one partial per dispatch group.
+//   DotFinal: sums the 8192 partials with one 1024-thread group and *stores*
+//             the total, so the destination slot never needs pre-clearing.
+// The previous version accumulated `(uint)round(sum * SCALER)` — a negative
+// float->uint conversion is undefined (saturates to 0 on NVIDIA), and the
+// global fixed-point total (~1e10) also overflowed uint32.
+#define DOT_GROUP_THREADS 128
+#define DOT_WARPS         (DOT_GROUP_THREADS / 32)
 
-groupshared uint g_sum;
-uint _Index;
+groupshared float g_warpSums[DOT_WARPS];
 
-[numthreads(128, 1, 1)]
+StructuredBuffer<float> _dotPartialsR;
+RWStructuredBuffer<float> _dotPartialsW;
+int _PartialX;
+int _PartialY;
+int _PartialCount;
+int _Index;
+
+[numthreads(DOT_GROUP_THREADS, 1, 1)]
 void Dot (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
 {
-    if (gi == 0)
-        g_sum = 0;
-    GroupMemoryBarrierWithGroupSync();
     int3 blockBase = gid * 8;
     float sum = 0;
-    for (int iter = 0; iter < 4; iter++) 
+    [unroll]
+    for (int iter = 0; iter < 4; iter++)
     {
-        uint3 localCoord = MortonD3Decode(iter * 128 + gi);
+        uint3 localCoord = MortonD3Decode(iter * DOT_GROUP_THREADS + gi);
         int3 coord = blockBase + localCoord;
-        
-        float dot = _lhs[coord] * _rhs[coord];
-        sum += WaveActiveSum(dot);
+        sum += _lhs[coord] * _rhs[coord];
     }
+    sum = WaveActiveSum(sum);
     if (WaveIsFirstLane())
-    {
-        InterlockedAdd(g_sum, (uint)round(sum * SCALER));
-    }
+        g_warpSums[gi >> 5] = sum;
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0)
-        InterlockedAdd(_counterW[_Index], g_sum);
+        _dotPartialsW[gid.x + _PartialX * (gid.y + _PartialY * gid.z)] =
+            (g_warpSums[0] + g_warpSums[1]) + (g_warpSums[2] + g_warpSums[3]);
+}
+
+#define DOT_FINAL_THREADS 1024
+
+groupshared float g_finalSums[DOT_FINAL_THREADS / 32];
+
+[numthreads(DOT_FINAL_THREADS, 1, 1)]
+void DotFinal (uint gi : SV_GroupIndex)
+{
+    float sum = 0;
+    for (uint i = gi; i < (uint)_PartialCount; i += DOT_FINAL_THREADS)
+        sum += _dotPartialsR[i];
+    sum = WaveActiveSum(sum);
+    if (WaveIsFirstLane())
+        g_finalSums[gi >> 5] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0)
+    {
+        float total = 0;
+        [unroll]
+        for (int i = 0; i < DOT_FINAL_THREADS / 32; i++)
+            total += g_finalSums[i];
+        _counterW[_Index] = total;
+    }
 }
 
 Texture3D<float> _p;
 RWTexture3D<float> _Ap;
 
+// A p, plus the CG scalar p.Ap fused into the same pass (and the same
+// registers, so the two can never come from different dispatches).
+//
+// p.Ap is accumulated in Dirichlet form:
+//     p.Ap = -ih2 * sum_faces k (p_i - p_j)^2
+// Every term is non-negative, so the sum cannot lose its sign to
+// cancellation. The direct form sum p*(A p) does exactly that: in the air
+// |A p| ~ ih2*k*|p| ~ 1.5e5|p|, so once |p| ~ 1 the per-cell terms are ~1e6
+// while their sum is ~1e4 — 8 orders of cancellation, and the sign comes out
+// of the float rounding (observed: pAp flipping positive in violent frames,
+// then alpha = 59 and the pressure blowing up).
+// Each interior face is counted once, by the cell on its +side.
 [numthreads(128, 1, 1)]
 void Laplace (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
 {
     int3 blockBase = gid * 8;
+    float energy = 0;
+    [unroll]
     for (int iter = 0; iter < 4; iter++)
     {
         uint3 localCoord = MortonD3Decode(iter * 128 + gi);
         uint3 coord = blockBase + localCoord;
-        
-        float4 aFine = _coefficients[coord];
-        if (!IsActive(aFine.x)) 
+
+        float4 ac = _coefficients[coord];
+        if (!IsActive(ac.x))
         {
             _Ap[coord] = 0;
             continue;
         }
 
-        float ac;
-        float sum = NeighborSum(_p, _coefficients, coord, aFine, ac);
-        _Ap[coord] = _ih2 * (ac + sum);
+        float ace;
+        float sum = NeighborSum(_p, _coefficients, coord, ac, ace);
+        _Ap[coord] = _ih2 * (ace + sum);
+
+        const float pi = _p[coord];
+        if (IsActive(ac.y)) { const float d = pi - _p[coord - uint3(1, 0, 0)]; energy += ac.y * d * d; }
+        if (IsActive(ac.z)) { const float d = pi - _p[coord - uint3(0, 1, 0)]; energy += ac.z * d * d; }
+        if (IsActive(ac.w)) { const float d = pi - _p[coord - uint3(0, 0, 1)]; energy += ac.w * d * d; }
+    }
+
+    energy = WaveActiveSum(energy);
+    if (WaveIsFirstLane())
+        g_warpSums[gi >> 5] = energy;
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0)
+        _dotPartialsW[gid.x + _PartialX * (gid.y + _PartialY * gid.z)] =
+            -_ih2 * ((g_warpSums[0] + g_warpSums[1]) + (g_warpSums[2] + g_warpSums[3]));
+}
+
+// ------------------------------------------------------------------
+// PCG state. `_gridPressurePymaid[0]` is the solution V; the CG direction P
+// ping-pongs between two full-res buffers; Z is the preconditioned residual
+// the V-cycle produces; R is the true residual.
+// ------------------------------------------------------------------
+Texture3D<float> _ApR;         // read view of _Ap (a different dispatch writes it)
+Texture3D<float> _pR;          // read view of the direction
+RWTexture3D<float> _pW;        // write view of the direction (other buffer)
+Texture3D<float> _zR;          // preconditioned residual (read)
+
+Texture3D<float> _pressure;    // level-0 solution V (read)
+RWTexture3D<float> _VW;        // level-0 solution V (write)
+RWTexture3D<float> _RW;        // residual R
+RWTexture3D<float> _ZW;        // correction work buffer Z
+
+int _RzOld;
+int _RzNew;
+int _Iter;      // 0..pcgIterations-1, for the per-iteration diagnostic log
+
+// Per-iteration (rz, pAp, alpha, beta). Separate from _counterW so no kernel
+// aliases the scalar buffer as both SRV and UAV.
+RWStructuredBuffer<float> _diagW;
+
+// R = b - A V, and cold-start Z so the next V-cycle solves A e = R from e = 0
+// (that is what makes M^-1 a fixed linear operator for CG).
+[numthreads(128, 1, 1)]
+void Residual (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
+{
+    int3 blockBase = gid * 8;
+    [unroll]
+    for (int iter = 0; iter < 4; iter++)
+    {
+        uint3 coord = blockBase + MortonD3Decode(iter * 128 + gi);
+
+        float4 ac = _coefficients[coord];
+        float r = 0;
+        if (IsActive(ac.x))
+        {
+            float ace;
+            float sum = NeighborSum(_pressure, _coefficients, coord, ac, ace);
+            r = _b[coord] - _ih2 * (ace + sum);
+        }
+        _RW[coord] = r;
+        _ZW[coord] = 0;
     }
 }
 
+// V += alpha P, R -= alpha Ap, and Z = 0 for the next cold V-cycle.
 [numthreads(128, 1, 1)]
-void UpdateV (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
+void UpdateVR (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
 {
+    // alpha = rz/pAp, positive for this (negative definite) operator. On a
+    // frame whose divergence is zero (the rest state, or a fully settled
+    // fluid) rz and pAp are both exactly 0, so this is a 0/0 — reject it and
+    // let the frame be a no-op instead of writing NaN into every cell.
+    float alpha = _counterR[_RzOld] / _counterR[1];
+    if (!(alpha > 0.0f && alpha < 1e3f))
+        alpha = 0.0f;
+
+    // Diagnostic: rz / pAp / alpha of this iteration, one record per step.
+    if (all(gid == uint3(0, 0, 0)) && gi == 0)
+    {
+        _diagW[_Iter * 4 + 0] = _counterR[_RzOld];
+        _diagW[_Iter * 4 + 1] = _counterR[1];
+        _diagW[_Iter * 4 + 2] = alpha;
+    }
+
     int3 blockBase = gid * 8;
+    [unroll]
     for (int iter = 0; iter < 4; iter++)
     {
-        uint3 localCoord = MortonD3Decode(iter * 128 + gi);
-        uint3 coord = blockBase + localCoord;
-        
-        _x[coord] = ((float)_counterR[0] / (float)_counterR[1]) * _p[coord];
+        uint3 coord = blockBase + MortonD3Decode(iter * 128 + gi);
+
+        // 0 * inf = NaN, so a rejected alpha alone is not enough: filter the
+        // products as well, or one non-finite cell keeps the state poisoned.
+        const float dp = alpha * _pR[coord];
+        const float da = alpha * _ApR[coord];
+        if (isfinite(dp)) _VW[coord] += dp;
+        if (isfinite(da)) _RW[coord] -= da;
+        _ZW[coord] = 0;
+    }
+}
+
+// P = Z + beta P  (beta = rz_new / rz_old)
+[numthreads(128, 1, 1)]
+void UpdateP (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
+{
+    // beta is in [0,1] whenever the preconditioned residual shrinks; anything
+    // else means the scalars are noise (or NaN), so fall back to P = Z instead
+    // of letting beta blow P up past the half-float range.
+    // beta must be < 1: rz is non-increasing for an SPD M, so beta == 1 means
+    // the last update changed nothing (alpha was rejected) and adding P again
+    // would only make the direction longer. Restart from P = Z instead.
+    float beta = _counterR[_RzNew] / _counterR[_RzOld];
+    if (!(beta >= 0.0f && beta < 1.0f))
+        beta = 0.0f;
+
+    if (all(gid == uint3(0, 0, 0)) && gi == 0)
+        _diagW[_Iter * 4 + 3] = beta;
+
+    int3 blockBase = gid * 8;
+    [unroll]
+    for (int iter = 0; iter < 4; iter++)
+    {
+        uint3 coord = blockBase + MortonD3Decode(iter * 128 + gi);
+
+        const float dir = _zR[coord] + beta * _pR[coord];
+        _pW[coord] = isfinite(dir) ? dir : 0.0f;
     }
 }
