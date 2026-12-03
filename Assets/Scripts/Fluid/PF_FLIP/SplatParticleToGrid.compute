@@ -5,11 +5,16 @@
 
 #pragma kernel BlockRange
 #pragma kernel ClearGridWeight
-#pragma kernel P2G
+#pragma kernel P2GBucket
+#pragma kernel P2GDensityBucket
 #pragma kernel Normalize
 #pragma kernel AddForce
 
 float4 _Gravity;
+
+// A/B: bit-reverse the source-cell order inside each block so a warp's
+// atomics spread over the tile instead of colliding on neighbouring cells.
+uint _PermuteCells;
 
 StructuredBuffer<Particle> _Particles;
 StructuredBuffer<uint2> _ParticlesRangeR;
@@ -91,10 +96,25 @@ void ClearGridWeight(uint3 id : SV_DispatchThreadID)
         _WeightsSumW[id.x + i * _NumCells] = 0;
 }
 // ============================================================
-// Scatter P2G. Each 8x8x8 block gets a group; particles owned by
-// the block are streamed through 128 threads and splatted into a
-// 10x10x10 groupshared tile (1-cell halo each side) using warp
-// segmented reduction to fold same-cell lanes before atomics.
+// Scatter P2G. Each 8x8x8 block gets a group. The velocity/weight tile is
+// bucket-scattered: one thread owns a source cell, walks that cell's
+// particle range, accumulates the stencil in registers, then adds each
+// target to the groupshared tile once (see ScatterBucketVelocity).
+//
+// The accumulator is split into two dispatches because the stencils
+// differ:
+//
+//  * velocity + weight (6 planes): the three staggered components live
+//    on integer-aligned faces and the quadratic kernel has support 1.5,
+//    so a particle with frac > 0.5 reaches two cells above its own. The
+//    tile is 11^3 with a 1-cell halo on the low side and 2 on the high
+//    side (same asymmetric halo as the CUDA reference).
+//    11^3 * 6 * 4 B = 31,944 B, just under the 32 KiB limit.
+//  * density (1 plane): the poly6 kernel is centred with support 1, so a
+//    plain 10^3 tile with a 1-cell halo on both sides suffices.
+//
+// Splitting them is what keeps both tiles under 32 KiB: a combined
+// 11^3 * 7 tile would need 37,268 B.
 // ============================================================
 #define SCALER 2048.0
 // Velocity planes accumulate MASS-weighted sums (water x1000): at SCALER
@@ -104,16 +124,33 @@ void ClearGridWeight(uint3 id : SV_DispatchThreadID)
 #define VSCALER 256.0
 #define SPLAT_SIZE 128
 
-// 10*10*10 cells * 7 planes (vel.xyz, weight.xyz, density)
-groupshared int g_dataSum[10 * 10 * 10 * 7];
+#define VEL_TILE 11
+#define VEL_CELLS (VEL_TILE * VEL_TILE * VEL_TILE)
+#define VEL_PLANES 6
 
-inline int LocalIdx(int3 coord)
+#define DENS_TILE 10
+#define DENS_CELLS (DENS_TILE * DENS_TILE * DENS_TILE)
+
+// Both entry points share one groupshared allocation; each clears only the
+// region its own layout uses (its size is a prefix of the larger velocity
+// tile), so the compiler allocates VEL_CELLS * VEL_PLANES once.
+groupshared int g_dataSum[VEL_CELLS * VEL_PLANES];
+
+inline int VelLocalIdx(int3 coord)
 {
-    return coord.x + coord.y * 10 + coord.z * 100;
+    return coord.x + coord.y * VEL_TILE + coord.z * VEL_TILE * VEL_TILE;
 }
-inline int3 LocalCoord(int i)
+inline int3 VelLocalCoord(int i)
 {
-    return int3(i % 10, i / 10 % 10, i / 100);
+    return int3(i % VEL_TILE, i / VEL_TILE % VEL_TILE, i / (VEL_TILE * VEL_TILE));
+}
+inline int DensLocalIdx(int3 coord)
+{
+    return coord.x + coord.y * DENS_TILE + coord.z * DENS_TILE * DENS_TILE;
+}
+inline int3 DensLocalCoord(int i)
+{
+    return int3(i % DENS_TILE, i / DENS_TILE % DENS_TILE, i / (DENS_TILE * DENS_TILE));
 }
 
 // Per-axis kernel factor. Mirrors the kernel choice GetWeight makes in
@@ -127,171 +164,47 @@ inline float3 SeparableWeight(float3 abs_x)
 #endif
 }
 
-void ScatterParticleToSharedBlock(Particle p, int3 coordMin)
+// ============================================================
+// Tile -> global flush for the velocity bucket kernel.
+// Only cells strictly inside the block are exclusive to it: the +2
+// staggered tap lets a neighbour reach one cell further in, so the
+// exclusive velocity set is [coord0+2, coord0+6] (tile-local [3, 7]).
+// ============================================================
+void FlushVelocityTile(int3 coordMin, uint gi)
 {
-    float3 pos = DecodePosition(p.packedPosition);
-    float3 vel = DecodeVelocity(p.packedVelocity);
-
-    int3 pCoord = PositionCoord(p.packedPosition);
-    int3 localCoord = pCoord - coordMin;
-
-    // Segment same-cell lanes: a lane is a segment boundary when the previous
-    // lane targets a different local cell. `interval` is the length of the
-    // trailing run of same-cell lanes above this one.
-    //
-    // Note: WaveMatch/WaveMultiPrefixSum can express this more compactly, but
-    // both are emulated by DXC (ballot + shuffle loops), and WaveMultiPrefixSum
-    // costs one scan per component per stencil tap - 6 scans x 27 taps. That is
-    // far more than folding a run which, for Morton-sorted particles, is only
-    // 1-3 lanes deep. The explicit shuffle fold below is the faster form.
-    int laneid = WaveGetLaneIndex();
-    int local_idx = LocalIdx(localCoord);
-    bool is_boundary = WaveIsFirstLane();
-    if (!is_boundary)
+    for (int idx = gi; idx < VEL_CELLS; idx += SPLAT_SIZE)
     {
-        int prev_idx = WaveReadLaneAt(local_idx, laneid - 1);
-        is_boundary = prev_idx != local_idx;
-    }
+        int3 localCoord = VelLocalCoord(idx);
+        int3 globalCoord = coordMin + localCoord;
+        if (any(globalCoord < 0) || any(globalCoord >= _GridSize)) continue;
+        float sdf = _GridSDFR[globalCoord];
+        if (sdf > Band1 || sdf < -Band1)
+            continue;
 
-    uint mark = reversebits(WaveActiveBallot(is_boundary));
-    uint chk = laneid < 31 ? ((mark << (laneid + 1)) | ((1U << (laneid + 1)) - 1)) : 0xFFFFFFFF;
-    int interval = 31 - asint(firstbithigh(chk)); // trailing run of same-cell lanes
-    int iter = WaveActiveMax(interval);
-
-    // The kernel is separable: w(p - c) = wx(dx) * wy(dy) * wz(dz), so the 27
-    // stencil taps only need 3 distinct factors per axis. Precompute them once
-    // instead of re-deriving cell centres and evaluating the polynomial 3x per
-    // iteration (81 evaluations -> 9).
-    //
-    // The grid is staggered, so component vx is offset by -0.5 cells on x only,
-    // vy on y only, vz on z only. Per axis that gives two factor sets: the
-    // half-shifted one (used by the component living on that axis) and the
-    // cell-centred one (used by the other two components).
-    //
-    // Distance from particle to the tap at cellCenter, in cell units:
-    //   dCentre = pos/h - (coord + 0.5),  dStagger = dCentre + 0.5
-    const float3 posCells = pos * _InvCellSize;
-    const float3 dCentre0 = posCells - ((float3)pCoord + 0.5f);
-    const float3 dStagger0 = dCentre0 + 0.5f;
-
-    // wCentre[o] / wStagger[o] hold the per-axis factors for stencil offset o-1.
-    float3 wCentre[3];
-    float3 wStagger[3];
-    [unroll]
-    for (int o = 0; o < 3; ++o)
-    {
-        const float fo = (float)(o - 1);
-        wCentre[o]  = SeparableWeight(abs(dCentre0  - fo));
-        wStagger[o] = SeparableWeight(abs(dStagger0 - fo));
-    }
-
-    // 3x3x3 splat (quadratic kernel support), same footprint as full-sim splat.
-    // [unroll] is required, not cosmetic: it makes the wCentre/wStagger indices
-    // compile-time constants. Left dynamic, those local arrays spill to scratch
-    // memory instead of staying in registers.
-    [unroll]
-    for (int offi = -1; offi <= 1; ++offi)
-    [unroll]
-    for (int offj = -1; offj <= 1; ++offj)
-    [unroll]
-    for (int offk = -1; offk <= 1; ++offk)
-    {
-        int3 neighborCoord = pCoord + int3(offi, offj, offk);
-
-        const int3 o3 = int3(offi, offj, offk) + 1;
-        // vx: staggered on x, centred on y/z. vy: staggered on y. vz: on z.
-        float3 weights = float3(
-            wStagger[o3.x].x * wCentre[o3.y].y  * wCentre[o3.z].z,
-            wCentre[o3.x].x  * wStagger[o3.y].y * wCentre[o3.z].z,
-            wCentre[o3.x].x  * wCentre[o3.y].y  * wStagger[o3.z].z);
-
-        // One-fluid momentum weighting: the cell velocity is the MASS-
-        // weighted particle average (water 1000 : air 1), not the plain
-        // count average. A phase-blind average lets air particles drag
-        // interface water at full strength — tangential (shear) coupling is
-        // entirely defined by the transfer operators, since pressure only
-        // projects the normal direction. Deliberate divergence from the CPU
-        // reference, which is phase-blind here (user diagnosis 2026-09-07:
-        // air cannot blow water particles around).
-        const float mass = UnpackPhase(p.packedPosition.y) ? 1000.0 : 1.0;
-        float3 warp_velocity_sum = mass * weights * vel;
-        float3 warp_weight_sum = mass * weights;
-
-        // density kernel is NOT separable - evaluate poly6 on the centred
-        // distance to this tap (same as GPU_FLIP's pos - cellCenter, but in
-        // cell units reusing the precomputed offset: posCells - (coord+o+0.5))
-        const float3 dCentre = dCentre0 - (o3 - 1);
-        float density = SmoothingKernelPoly6(dot(dCentre, dCentre));
-
-        // fold this offset's contribution across the same-cell lane run
-        int stride = 1;
-        while (stride <= iter)
+        int globalIdx = Morton3DEncode(globalCoord);
+        bool interior = all(localCoord >= 3) && all(localCoord <= 7);
+        if (interior)
         {
-            float3 neighbor_velocity = WaveReadLaneAt(warp_velocity_sum, laneid + stride);
-            float3 neighbor_weights = WaveReadLaneAt(warp_weight_sum, laneid + stride);
-            float neighbor_density = WaveReadLaneAt(density, laneid + stride);
-            if (stride <= interval)
-            {
-                warp_velocity_sum += neighbor_velocity;
-                warp_weight_sum += neighbor_weights;
-                density += neighbor_density;
-            }
-            stride <<= 1;
+            [unroll]
+            for (int j = 0; j < VEL_PLANES; ++j)
+                _WeightsSumW[globalIdx + j * _NumCells] = g_dataSum[idx + j * VEL_CELLS];
         }
-
-        int index = LocalIdx(localCoord + int3(offi, offj, offk));
-        bool is_valid = all(neighborCoord >= 0) && all(neighborCoord < _GridSize) && index >= 0 && index < 1000;
-
-        if (is_boundary && is_valid)
+        else
         {
-            InterlockedAdd(g_dataSum[index + 0 * 1000], (int)round(warp_velocity_sum.x * VSCALER));
-            InterlockedAdd(g_dataSum[index + 1 * 1000], (int)round(warp_velocity_sum.y * VSCALER));
-            InterlockedAdd(g_dataSum[index + 2 * 1000], (int)round(warp_velocity_sum.z * VSCALER));
-            InterlockedAdd(g_dataSum[index + 3 * 1000], (int)round(warp_weight_sum.x * SCALER));
-            InterlockedAdd(g_dataSum[index + 4 * 1000], (int)round(warp_weight_sum.y * SCALER));
-            InterlockedAdd(g_dataSum[index + 5 * 1000], (int)round(warp_weight_sum.z * SCALER));
-
-            InterlockedAdd(g_dataSum[index + 6 * 1000], (int)round(density * SCALER));
+            [unroll]
+            for (int j = 0; j < VEL_PLANES; ++j)
+                InterlockedAdd(_WeightsSumW[globalIdx + j * _NumCells], g_dataSum[idx + j * VEL_CELLS]);
         }
     }
 }
-[numthreads(SPLAT_SIZE, 1, 1)]
-void P2G(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+
+// Density is centred with a 1-cell footprint, so its exclusive set is
+// [coord0+1, coord0+6] (tile-local [2, 7]).
+void FlushDensityTile(int3 coordMin, uint gi)
 {
-    // clear the 10x10x10x7 groupshared accumulator
-    for (int c = gi; c < 1000; c += SPLAT_SIZE)
+    for (int idx = gi; idx < DENS_CELLS; idx += SPLAT_SIZE)
     {
-        [unroll]
-        for (int j = 0; j < 7; ++j)
-            g_dataSum[c + j * 1000] = 0;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    // gid is the 3D block coord; block Morton code indexes the range buffer
-    int3 coord0 = (int3)gid * 8;
-    int3 coordMin = coord0 - 1; // 1-cell halo
-    uint2 range = _BlockParticleRangeR[Coord2Idx(gid)];
-
-    if (range.x < range.y)
-    {
-        uint num_groups = (range.y - range.x + SPLAT_SIZE - 1) / SPLAT_SIZE;
-        for (uint i = 0; i < num_groups; i++)
-        {
-            uint pid = range.x + SPLAT_SIZE * i + gi;
-            if (pid < range.y)
-                ScatterParticleToSharedBlock(_Particles[pid], coordMin);
-        }
-    }
-
-    GroupMemoryBarrierWithGroupSync();
-
-    // flush groupshared tile to global. Interior cells (no cross-block
-    // overlap) store directly; the 1-cell halo folds into neighbours' tiles
-    // via atomics.
-    if (range.x >= range.y) return;
-    for (int idx = gi; idx < 1000; idx += SPLAT_SIZE)
-    {
-        int3 localCoord = LocalCoord(idx);
+        int3 localCoord = DensLocalCoord(idx);
         int3 globalCoord = coordMin + localCoord;
         if (any(globalCoord < 0) || any(globalCoord >= _GridSize)) continue;
         float sdf = _GridSDFR[globalCoord];
@@ -301,18 +214,233 @@ void P2G(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         int globalIdx = Morton3DEncode(globalCoord);
         bool interior = all(localCoord > 1) && all(localCoord < 8);
         if (interior)
-        {
-            [unroll]
-            for (int j = 0; j < 7; ++j)
-                _WeightsSumW[globalIdx + j * _NumCells] = g_dataSum[idx + j * 1000];
-        }
+            _WeightsSumW[globalIdx + 6 * _NumCells] = g_dataSum[idx];
         else
+            InterlockedAdd(_WeightsSumW[globalIdx + 6 * _NumCells], g_dataSum[idx]);
+    }
+}
+
+// ============================================================
+// Bucket variant. One thread owns a source cell ("bucket"): every particle
+// in the cell targets the same 36 cells per axis (our base is fixed at the
+// particle cell), so walk the cell's per-cell particle range, accumulate the
+// stencil in registers, then add each target to the tile once. Axes run
+// sequentially, so the same 36x2 accumulators are reused for y and z.
+// ============================================================
+inline float Kernel1D(float d)
+{
+    return SeparableWeight(float3(abs(d), 0.0f, 0.0f)).x;
+}
+inline float4 StaggerFactors(float d)
+{
+    // offsets -1, 0, 1, 2 relative to the particle's cell
+    return float4(Kernel1D(d + 1.0f), Kernel1D(d), Kernel1D(d - 1.0f), Kernel1D(d - 2.0f));
+}
+inline float3 CentreFactors(float d)
+{
+    // offsets -1, 0, 1 (d already includes the half-cell shift)
+    return float3(Kernel1D(d + 1.0f), Kernel1D(d), Kernel1D(d - 1.0f));
+}
+
+// Per-particle quantities for one axis. The particle belongs to cellGlobal
+// (per-cell range), so packed.x is already that cell's Morton code: dC/dS are
+// derived straight from the packed fractional position.
+inline void AxisParticle(Particle p, int axis, out float velAxis, out float mass,
+                         out float dStag, out float dCen1, out float dCen2)
+{
+    const float3 localPos = UnpackUint3(p.packedPosition.y) / 1023.0;
+    const float3 dC = localPos - 0.5f;
+    const float3 dS = localPos;
+    const float3 vel = DecodeVelocity(p.packedVelocity);
+
+    // pick this axis's staggered component and the two centred ones
+    if (axis == 0)      { dStag = dS.x; dCen1 = dC.y; dCen2 = dC.z; velAxis = vel.x; }
+    else if (axis == 1) { dStag = dS.y; dCen1 = dC.z; dCen2 = dC.x; velAxis = vel.y; }
+    else                { dStag = dS.z; dCen1 = dC.x; dCen2 = dC.y; velAxis = vel.z; }
+
+    // One-fluid momentum weighting (water 1000 : air 1), same as the
+    // per-particle kernel.
+    mass = UnpackPhase(p.packedPosition.y) ? 1000.0 : 1.0;
+}
+
+void ScatterBucketVelocity(int3 cellGlobal, int3 coordMin)
+{
+    uint2 range = _ParticlesRangeR[Morton3DEncode(cellGlobal)];
+    if (range.x >= range.y) return;
+
+    int3 localCoord = cellGlobal - coordMin;
+
+    // [loop] keeps this a real loop so the 36x2 accumulators are reused across
+    // axes rather than tripled to 216.
+    [loop]
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        // e0 = staggered axis, e1/e2 = the two centred axes
+        int3 e0, e1, e2;
+        if (axis == 0)      { e0 = int3(1, 0, 0); e1 = int3(0, 1, 0); e2 = int3(0, 0, 1); }
+        else if (axis == 1) { e0 = int3(0, 1, 0); e1 = int3(0, 0, 1); e2 = int3(1, 0, 0); }
+        else                { e0 = int3(0, 0, 1); e1 = int3(1, 0, 0); e2 = int3(0, 1, 0); }
+
+        const int planeV = axis * VEL_CELLS;
+        const int planeW = (3 + axis) * VEL_CELLS;
+
+        float vsum[36];
+        float wsum[36];
+        [unroll]
+        for (int i = 0; i < 36; ++i)
         {
+            vsum[i] = 0.0f;
+            wsum[i] = 0.0f;
+        }
+
+        for (uint pid = range.x; pid < range.y; ++pid)
+        {
+            Particle p = _Particles[pid];
+            float velAxis, mass, dStag, dCen1, dCen2;
+            AxisParticle(p, axis, velAxis, mass, dStag, dCen1, dCen2);
+
+            const float4 ws = StaggerFactors(dStag);
+            const float3 wa = CentreFactors(dCen1);
+            const float3 wb = CentreFactors(dCen2);
+
             [unroll]
-            for (int j = 0; j < 7; ++j)
-                InterlockedAdd(_WeightsSumW[globalIdx + j * _NumCells], g_dataSum[idx + j * 1000]);
+            for (int i0 = 0; i0 < 4; ++i0)
+            [unroll]
+            for (int i1 = 0; i1 < 3; ++i1)
+            [unroll]
+            for (int i2 = 0; i2 < 3; ++i2)
+            {
+                const int c = (i0 * 3 + i1) * 3 + i2;
+                const float w = mass * ws[i0] * wa[i1] * wb[i2];
+                vsum[c] += w * velAxis;
+                wsum[c] += w;
+            }
+        }
+
+        // flush the bucket's 36 targets into the shared tile
+        [unroll]
+        for (int i0 = 0; i0 < 4; ++i0)
+        [unroll]
+        for (int i1 = 0; i1 < 3; ++i1)
+        [unroll]
+        for (int i2 = 0; i2 < 3; ++i2)
+        {
+            const int c = (i0 * 3 + i1) * 3 + i2;
+            const int3 off = (i0 - 1) * e0 + (i1 - 1) * e1 + (i2 - 1) * e2;
+            const int index = VelLocalIdx(localCoord + off);
+            InterlockedAdd(g_dataSum[index + planeV], (int)round(vsum[c] * VSCALER));
+            InterlockedAdd(g_dataSum[index + planeW], (int)round(wsum[c] * SCALER));
         }
     }
+}
+
+[numthreads(SPLAT_SIZE, 1, 1)]
+void P2GBucket(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    for (int c = gi; c < VEL_CELLS * VEL_PLANES; c += SPLAT_SIZE)
+        g_dataSum[c] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    int3 coord0 = (int3)gid * 8;
+    int3 coordMin = coord0 - 1;
+    uint2 range = _BlockParticleRangeR[Coord2Idx(gid)];
+
+    if (range.x < range.y)
+    {
+        // 512 source cells, 4 per thread. Bit-reverse the 9-bit cell index so
+        // adjacent lanes work on far-apart cells: neighbouring cells target
+        // heavily overlapping tile cells, and same-address atomics from one
+        // warp serialize. The reversal is a bijection, so coverage is intact.
+        for (uint i = 0; i < 4; ++i)
+        {
+            const uint t = gi + i * SPLAT_SIZE;
+            const uint cellIdx = _PermuteCells ? (reversebits(t) >> 23) : t;
+            const int3 cellLocal = int3(cellIdx & 7u, (cellIdx >> 3) & 7u, (cellIdx >> 6) & 7u);
+            ScatterBucketVelocity(coord0 + cellLocal, coordMin);
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (range.x >= range.y) return;
+    FlushVelocityTile(coordMin, gi);
+}
+
+// ============================================================
+// Density bucket variant: same bucket structure, 3x3x3 = 27 accumulators
+// (one quantity, so no per-axis split is needed).
+// ============================================================
+void ScatterBucketDensity(int3 cellGlobal, int3 coordMin)
+{
+    uint2 range = _ParticlesRangeR[Morton3DEncode(cellGlobal)];
+    if (range.x >= range.y) return;
+
+    int3 localCoord = cellGlobal - coordMin;
+
+    float dsum[27];
+    [unroll]
+    for (int i = 0; i < 27; ++i)
+        dsum[i] = 0.0f;
+
+    for (uint pid = range.x; pid < range.y; ++pid)
+    {
+        Particle p = _Particles[pid];
+        // packed.x == cellGlobal here, so the Morton decode is redundant.
+        const float3 dC = UnpackUint3(p.packedPosition.y) / 1023.0 - 0.5f;
+
+        [unroll]
+        for (int offi = -1; offi <= 1; ++offi)
+        [unroll]
+        for (int offj = -1; offj <= 1; ++offj)
+        [unroll]
+        for (int offk = -1; offk <= 1; ++offk)
+        {
+            const int c = ((offi + 1) * 3 + (offj + 1)) * 3 + (offk + 1);
+            const float3 dCentre = dC - float3(offi, offj, offk);
+            dsum[c] += SmoothingKernelPoly6(dot(dCentre, dCentre));
+        }
+    }
+
+    [unroll]
+    for (int offi = -1; offi <= 1; ++offi)
+    [unroll]
+    for (int offj = -1; offj <= 1; ++offj)
+    [unroll]
+    for (int offk = -1; offk <= 1; ++offk)
+    {
+        const int c = ((offi + 1) * 3 + (offj + 1)) * 3 + (offk + 1);
+        const int index = DensLocalIdx(localCoord + int3(offi, offj, offk));
+        InterlockedAdd(g_dataSum[index], (int)round(dsum[c] * SCALER));
+    }
+}
+
+[numthreads(SPLAT_SIZE, 1, 1)]
+void P2GDensityBucket(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    for (int c = gi; c < DENS_CELLS; c += SPLAT_SIZE)
+        g_dataSum[c] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    int3 coord0 = (int3)gid * 8;
+    int3 coordMin = coord0 - 1;
+    uint2 range = _BlockParticleRangeR[Coord2Idx(gid)];
+
+    if (range.x < range.y)
+    {
+        // same cell order as the velocity bucket (see P2GBucket)
+        for (uint i = 0; i < 4; ++i)
+        {
+            const uint t = gi + i * SPLAT_SIZE;
+            const uint cellIdx = _PermuteCells ? (reversebits(t) >> 23) : t;
+            const int3 cellLocal = int3(cellIdx & 7u, (cellIdx >> 3) & 7u, (cellIdx >> 6) & 7u);
+            ScatterBucketDensity(coord0 + cellLocal, coordMin);
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (range.x >= range.y) return;
+    FlushDensityTile(coordMin, gi);
 }
 
 // ============================================================

@@ -29,6 +29,10 @@ public class PhaseFieldFLIP : MonoBehaviour
     public ComputeShader mcCs;
     public ComputeShader solverCs;
 
+    // A/B: bit-reverse the P2G source-cell order inside each block so a warp's
+    // shared atomics spread over the tile instead of colliding on neighbours.
+    public bool permuteScatterCells = true;
+
     [Range(0, 1)]
     public float flipness;
     // air's kinematic viscosity is ~15x water's — air eddies should
@@ -115,14 +119,15 @@ public class PhaseFieldFLIP : MonoBehaviour
     
     private int _kernelBlockRange;
     private int _kernelClearGridWeight;
-    private int _kernelSplatP2G;
+    private int _kernelSplatP2GBucket;
+    private int _kernelSplatP2GDensityBucket;
     private int _kernelNormalize;
     private int _kernelSplatForce;
 
     private int _kernelDivergence;
     private int _kernelUpdateVelocity;
     private int _kernelG2P;
-    private int _kernelAdvection;
+    private int _kernelAdvectionBlock;
     private int _kernelGridAdvection;
 
     private int _kernelRendering;
@@ -203,7 +208,8 @@ public class PhaseFieldFLIP : MonoBehaviour
         
         _kernelBlockRange = splatP2GCs.FindKernel("BlockRange");
         _kernelClearGridWeight = splatP2GCs.FindKernel("ClearGridWeight");
-        _kernelSplatP2G = splatP2GCs.FindKernel("P2G");
+        _kernelSplatP2GBucket = splatP2GCs.FindKernel("P2GBucket");
+        _kernelSplatP2GDensityBucket = splatP2GCs.FindKernel("P2GDensityBucket");
         _kernelNormalize = splatP2GCs.FindKernel("Normalize");
         _kernelSplatForce = splatP2GCs.FindKernel("AddForce");
 
@@ -222,7 +228,7 @@ public class PhaseFieldFLIP : MonoBehaviour
         _kernelUpdateVelocity = projectionCs.FindKernel("UpdateVelocity");
         
         _kernelG2P = G2PCs.FindKernel("G2P");
-        _kernelAdvection = G2PCs.FindKernel("Advection");
+        _kernelAdvectionBlock = G2PCs.FindKernel("AdvectionBlock");
         _kernelGridAdvection = G2PCs.FindKernel("GridAdvection");
         _kernelRendering = initCs.FindKernel("PrepareForRendering");
 
@@ -243,7 +249,7 @@ public class PhaseFieldFLIP : MonoBehaviour
         _mpb.SetFloat("_Radius", ParticleRadius);
         _mpb.SetFloat("_NearClipPlane", Camera.main.nearClipPlane);
         _mpb.SetFloat("_FarClipPlane", Camera.main.farClipPlane);
-        _mpb.SetVector("_SlowColor", new Color(0f, 0.32f, 0.7735849f, 1f));
+        _mpb.SetVector("_SlowColor", new Color(0.02f, 0.124f, 0.375f, 1f));
         _mpb.SetVector("_FastColor", new Color(0.5999911f, 0.7552593f, 0.9150943f, 1f));
         _mpb.SetVector("_VelocityRange", new Vector2(2f, 8f));
         _mpb.SetFloat("_FresnelPower", 0.3f);
@@ -614,6 +620,7 @@ public class PhaseFieldFLIP : MonoBehaviour
     {
         var cs = splatP2GCs;
         SetParams(cmd, cs);
+        cmd.SetComputeIntParam(cs, "_PermuteCells", permuteScatterCells ? 1 : 0);
 
         // build per-block particle ranges from the Morton per-cell ranges
         int kernel = _kernelBlockRange;
@@ -626,9 +633,20 @@ public class PhaseFieldFLIP : MonoBehaviour
         cmd.SetComputeBufferParam(cs, kernel, "_WeightsSumW", _gridWeightsTemp);
         cmd.DispatchCompute(cs, kernel, NumGrids / 256, 1, 1);
 
-        // scatter particles into the grid, one group per 8x8x8 block
-        kernel = _kernelSplatP2G;
+        // bucket-scatter into the velocity/weight tile, one group per 8x8x8 block
+        kernel = _kernelSplatP2GBucket;
         cmd.SetComputeBufferParam(cs, kernel, "_BlockParticleRangeR", _blockParticleRange);
+        cmd.SetComputeBufferParam(cs, kernel, "_ParticlesRangeR", _gridParticleRange.Read);
+        cmd.SetComputeBufferParam(cs, kernel, "_Particles", _particles.Read);
+        cmd.SetComputeBufferParam(cs, kernel, "_WeightsSumW", _gridWeightsTemp);
+        cmd.SetComputeTextureParam(cs, kernel, "_GridSDFR", _gridSDF);
+        cmd.DispatchCompute(cs, kernel, GridSize.x / 8, GridSize.y / 8, GridSize.z / 8);
+
+        // density goes through its own centred 3x3x3 tile (plane 6), so the
+        // velocity tile can carry the staggered +2 tap and stay under 32 KiB
+        kernel = _kernelSplatP2GDensityBucket;
+        cmd.SetComputeBufferParam(cs, kernel, "_BlockParticleRangeR", _blockParticleRange);
+        cmd.SetComputeBufferParam(cs, kernel, "_ParticlesRangeR", _gridParticleRange.Read);
         cmd.SetComputeBufferParam(cs, kernel, "_Particles", _particles.Read);
         cmd.SetComputeBufferParam(cs, kernel, "_WeightsSumW", _gridWeightsTemp);
         cmd.SetComputeTextureParam(cs, kernel, "_GridSDFR", _gridSDF);
@@ -705,12 +723,13 @@ public class PhaseFieldFLIP : MonoBehaviour
         cmd.SetComputeVectorParam(cs, "_Gravity", new Vector4(0f, -9f, 0f, 0f));
         cmd.DispatchCompute(cs, kernel, _pGroupThreadsX, 1, 1);
         
-        kernel = _kernelAdvection;
-        cmd.SetComputeBufferParam(cs, kernel, "_CounterR", _counterBuffer);
+        // block-structured advection with the velocity tile staged in groupshared
+        kernel = _kernelAdvectionBlock;
         cmd.SetComputeTextureParam(cs, kernel, "_VelocityR", _gridVelocity);
         cmd.SetComputeTextureParam(cs, kernel, "_GridPhaseR", _gridPhase);
         cmd.SetComputeBufferParam(cs, kernel, "_Particles", _particles.Read);
-        cmd.DispatchCompute(cs, kernel, _pGroupThreadsX, 1, 1);
+        cmd.SetComputeBufferParam(cs, kernel, "_BlockParticleRangeR", _blockParticleRange);
+        cmd.DispatchCompute(cs, kernel, GridSize.x / 8, GridSize.y / 8, GridSize.z / 8);
         
         kernel = _kernelGridAdvection;
         cmd.SetComputeTextureParam(cs, kernel, "_VelocityR", _gridVelocity);

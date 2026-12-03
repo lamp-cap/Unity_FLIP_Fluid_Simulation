@@ -161,6 +161,7 @@ MonoBehaviour:
   countingSortCs: {fileID: 7200000, guid: 724ee015ac2ad264688b2097b5f347de, type: 3}
   mcCs: {fileID: 7200000, guid: cbefffa4c1505b54689332f612d627e6, type: 3}
   solverCs: {fileID: 7200000, guid: 52b98e85d8d6f1d44b0a29bf9021ee8e, type: 3}
+  permuteScatterCells: 0
   flipness: 0.983
   airFlipness: 0.807
   mouseForce: 1

@@ -21,7 +21,7 @@ public class AdaptiveNarrowBandSolver : MonoBehaviour
     // ── 领域常量 ──────────────────────────────────────────────────────────
     private const int GridWidth      = 16;  // 块网格宽度（块数/边）
     private const int GridCount      = GridWidth * GridWidth;
-    private const int BlockWorldSize = 8;   // level 0 块覆盖的精细格数（边长）
+    private const int BlockWorldSize = 16;  // level 0 块覆盖的精细格数（边长）
     private const int FineWidth      = GridWidth * BlockWorldSize; // = 128 精细格/边
     private const int FineCount      = FineWidth * FineWidth;
     private const int Band1          = 2;   // cellSDF ≥ Band1：深水，不靠粒子判类型
@@ -86,8 +86,8 @@ public class AdaptiveNarrowBandSolver : MonoBehaviour
     private static int  FineCoord2Idx(int x, int y) => x + y * FineWidth;
     private static int2 FineIdx2Coord(int i)          => new int2(i % FineWidth, i / FineWidth);
 
-    // level 0 → BlockWidth=8, level 1 → 4, level 2 → 2
-    private static int   BlockWidth(int level)  => 1 << (3 - level);
+    // level 0 → BlockWidth=16, level 1 → 8, level 2 → 4
+    private static int   BlockWidth(int level)  => 1 << (4 - level);
     // level 0 → h=1.0, level 1 → 2.0, level 2 → 4.0
     private static float GetH(int level)        => 1 << level;
     private static int   GetBlockSize(int level) { int w = BlockWidth(level); return w * w; }
@@ -882,7 +882,7 @@ public class AdaptiveNarrowBandSolver : MonoBehaviour
         rangeOut.CopyTo(_particleRange);
     }
 
-    // flat 物理量容量保证。最坏情形 = 全部块 level 0 = GridCount·64 = FineCount，
+    // flat 物理量容量保证。最坏情形 = 全部块 level 0 = GridCount·256 = FineCount，
     // 故直接按 FineCount 预分配一次即可，无需逐帧扩容。
     private void EnsureGridCapacity()
     {
