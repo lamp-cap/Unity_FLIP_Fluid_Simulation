@@ -138,7 +138,7 @@ GameObject:
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
-  m_IsActive: 0
+  m_IsActive: 1
 --- !u!114 &480652243
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -161,16 +161,22 @@ MonoBehaviour:
   countingSortCs: {fileID: 7200000, guid: 724ee015ac2ad264688b2097b5f347de, type: 3}
   mcCs: {fileID: 7200000, guid: cbefffa4c1505b54689332f612d627e6, type: 3}
   solverCs: {fileID: 7200000, guid: 52b98e85d8d6f1d44b0a29bf9021ee8e, type: 3}
+  solverPackedCs: {fileID: 7200000, guid: 72bb42c1a80fa03448d5347749f3c18e, type: 3}
   permuteScatterCells: 0
   flipness: 0.983
   airFlipness: 0.807
+  sprayAirMix: 0.05
   mouseForce: 1
   mouseForceRange: 2.5
   threshold: 0.5
   drawType: 0
   meshMat: {fileID: 2100000, guid: b10ed8ca361f71d4db26639892ce1e22, type: 2}
   digitMat: {fileID: 2100000, guid: a26dfe4acedb8504a9e77fee932f8775, type: 2}
-  pcgIterations: 4
+  pcgIterations: 32
+  cycleMu: 1
+  smootherOmega: 0.8
+  maxVelocity: 50
+  packedLevel0: 0
   debugSolverDots: 0
 --- !u!4 &480652244
 Transform:
@@ -203,7 +209,7 @@ GameObject:
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
-  m_IsActive: 1
+  m_IsActive: 0
 --- !u!114 &561548875
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -233,7 +239,6 @@ MonoBehaviour:
   threshold: 0.5
   pcgIterations: 1
   debugSolverDots: 0
-  permuteScatterCells: 0
   drawType: 0
   meshMat: {fileID: 2100000, guid: b10ed8ca361f71d4db26639892ce1e22, type: 2}
   digitMat: {fileID: 2100000, guid: a26dfe4acedb8504a9e77fee932f8775, type: 2}

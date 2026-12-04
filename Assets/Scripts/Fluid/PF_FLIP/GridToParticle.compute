@@ -29,6 +29,8 @@ float3 _Gravity;
 // air eddies should decay faster — the air side blends more PIC in
 float _Flipness;      // water
 float _AirFlipness;   // air
+// Per-frame blend of ambient air velocity into ballistic spray droplets.
+float _SprayAirMix;
 
 inline float3 WorldPosToGrid(const float3 pos)
 {
@@ -124,7 +126,12 @@ void G2P (uint3 id : SV_DispatchThreadID)
     {
         // Ballistic droplet: gravity is folded in here; Advection then
         // integrates straight with the particle's own velocity (bit 31).
-        p.packedVelocity = EncodeVelocity(lerp(DecodeVelocity(p.packedVelocity) + _Gravity * _DeltaTime, vel, 0.01));
+        // Pure free fall would ignore the wind, so mix in a little ambient
+        // air velocity (air-biased sample: the droplet's own cell velocity
+        // is water-dominated and would just feed its own motion back).
+        const float3 ballisticVel = DecodeVelocity(p.packedVelocity) + _Gravity * _DeltaTime;
+        const float3 airVel = SampleGridAirWeighted(pos, _VelocityR, _GridPhaseR);
+        p.packedVelocity = EncodeVelocity(lerp(ballisticVel, airVel, _SprayAirMix));
         p.packedPosition.y |= 0x80000000u;
         _Particles[p_id] = p;
         return;

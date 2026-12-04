@@ -72,7 +72,8 @@ void Blur (uint3 id : SV_DispatchThreadID)
 RWTexture3D<float> _GridSDFW;
 Texture3D<float> _GridSDFR;
 
-RWStructuredBuffer<uint2> _ParticlesRangeW;
+// End-only per-cell ranges: end[cell] is exclusive; begin is end[cell-1].
+RWStructuredBuffer<uint> _ParticlesRangeW;
 
 int3 _Start;
 int3 _End;
@@ -204,6 +205,6 @@ void ParticlesCounter (uint id : SV_GroupIndex)
         {
             _ParticlesIDW[offset + j] = -1; // if need add particle, set -1
         }
-        _ParticlesRangeW[globalIdx] = min(uint2(offset, offset + expect), _NumParticles - 1);
+        _ParticlesRangeW[globalIdx] = min((uint)(offset + expect), (uint)_NumParticles - 1);
     }
 }

@@ -11,6 +11,8 @@
 #pragma kernel UpdateVR
 #pragma kernel UpdateP
 #pragma kernel Residual
+#pragma kernel ResidualSum
+#pragma kernel ProjectResidual
 
 Texture3D<float4> _coefficients;
 Texture3D<float> _b;
@@ -20,6 +22,8 @@ int3 _size;
 float _h;
 float _h2;
 float _ih2;
+// Red-black GS relaxation factor: 1.0 = plain GS, >1 over-relaxed.
+float _Omega;
 
 inline uint Morton3DGetThirdBits(uint num) {
     uint x = num        & 0x49249249;
@@ -64,7 +68,7 @@ void RedBlackGaussianSeidel(uint i, uint3 blockBase, uint color)
         float4 ac = _coefficients[coord];
 
         if (abs(ac.x) > 1e-5f)
-            _x[coord] = lerp(_x[coord], (_h2 * _b[coord] - NeighborSum(coord, ac)) / ac.x, 1.2);
+            _x[coord] = lerp(_x[coord], (_h2 * _b[coord] - NeighborSum(coord, ac)) / ac.x, _Omega);
     }
 }
 
@@ -499,5 +503,49 @@ void UpdateP (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
 
         const float dir = _zR[coord] + beta * _pR[coord];
         _pW[coord] = isfinite(dir) ? dir : 0.0f;
+    }
+}
+
+// ------------------------------------------------------------------
+// Nullspace projection. PF's pressure operator is all-Neumann (every
+// in-domain cell is FLUID, walls are SOLID), so a constant vector is in
+// its nullspace and the V-cycle cannot reduce it. Remove the global mean
+// of R before every V-cycle; slot 3 of _counterR is free (the CG scalars
+// use 0..2). The phase-region constants are deliberately NOT projected:
+// they are only NEAR-null (weakly coupled across the interface) and are
+// exactly the pressure jump that holds the free surface up — removing
+// them makes CG appear to converge while the liquid falls freely.
+// ------------------------------------------------------------------
+[numthreads(DOT_GROUP_THREADS, 1, 1)]
+void ResidualSum(uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
+{
+    int3 blockBase = gid * 8;
+    float sum = 0;
+    [unroll]
+    for (int iter = 0; iter < 4; iter++)
+    {
+        uint3 coord = blockBase + MortonD3Decode(iter * DOT_GROUP_THREADS + gi);
+        sum += _RW[coord];
+    }
+    sum = WaveActiveSum(sum);
+    if (WaveIsFirstLane())
+        g_warpSums[gi >> 5] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0)
+        _dotPartialsW[gid.x + _PartialX * (gid.y + _PartialY * gid.z)] =
+            (g_warpSums[0] + g_warpSums[1]) + (g_warpSums[2] + g_warpSums[3]);
+}
+
+[numthreads(DOT_GROUP_THREADS, 1, 1)]
+void ProjectResidual(uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
+{
+    // Every 8^3 block holds 512 cells; _PartialCount counts the blocks.
+    const float mean = _counterR[3] * rcp(512.0f * (float)_PartialCount);
+    int3 blockBase = gid * 8;
+    [unroll]
+    for (int iter = 0; iter < 4; iter++)
+    {
+        uint3 coord = blockBase + MortonD3Decode(iter * DOT_GROUP_THREADS + gi);
+        _RW[coord] -= mean;
     }
 }

@@ -12,12 +12,11 @@
 
 float4 _Gravity;
 
-// A/B: bit-reverse the source-cell order inside each block so a warp's
-// atomics spread over the tile instead of colliding on neighbouring cells.
-uint _PermuteCells;
-
 StructuredBuffer<Particle> _Particles;
-StructuredBuffer<uint2> _ParticlesRangeR;
+// End-only per-cell ranges: end[cell] is the exclusive end index; begin is
+// end[cell-1] (0 for cell 0). The sorted particle array has no gaps, so the
+// array halves in size versus storing uint2(start,end) per cell.
+StructuredBuffer<uint> _ParticlesRangeR;
 
 StructuredBuffer<uint2> _BlockParticleRangeR;
 RWStructuredBuffer<uint2> _BlockParticleRangeW;
@@ -46,41 +45,18 @@ static float SmoothingKernelPoly6(float r2)
 }
 
 // ============================================================
-// BlockRange: reduce per-cell ranges (Morton) into per-block
-// ranges. 512 consecutive Morton cells == one 8x8x8 block, so
-// block b (== Morton code of the block coord) owns per-cell
-// entries [b*512, b*512+512).
+// BlockRange: 512 consecutive Morton cells == one 8x8x8 block, and the
+// sorted particle array has no gaps, so the block's particles are exactly
+// [end[firstCell-1], end[firstCell+511]). Two scalar reads instead of
+// reducing 512 per-cell ranges.
 // ============================================================
-groupshared uint2 g_blockRange[8];
-
-[numthreads(256, 1, 1)]
-void BlockRange(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+[numthreads(1, 1, 1)]
+void BlockRange(uint3 gid : SV_GroupID)
 {
-    uint rangeStart = gid.x * 512;
-    uint2 localRange = uint2(_NumParticles, 0);
-    [unroll(2)]
-    for (int i = 0; i < 2; ++i)
-    {
-        uint idx = i * 256 + gi;
-        uint2 range = _ParticlesRangeR[rangeStart + idx];
-        uint rangeX = WaveActiveMin(range.x);
-        uint rangeY = WaveActiveMax(range.y);
-        if (WaveIsFirstLane())
-            localRange = uint2(min(rangeX, localRange.x), max(rangeY, localRange.y));
-    }
-    if (WaveIsFirstLane())
-        g_blockRange[gi / 32] = localRange;
-
-    GroupMemoryBarrierWithGroupSync();
-
-    if (gi < 8)
-    {
-        uint2 range = g_blockRange[gi];
-        uint rangeX = WaveActiveMin(range.x);
-        uint rangeY = WaveActiveMax(range.y);
-        if (gi == 0)
-            _BlockParticleRangeW[gid.x] = uint2(rangeX, rangeY);
-    }
+    const uint firstCell = gid.x * 512;
+    const uint begin = firstCell == 0 ? 0 : _ParticlesRangeR[firstCell - 1];
+    const uint end = _ParticlesRangeR[firstCell + 511];
+    _BlockParticleRangeW[gid.x] = uint2(begin, end);
 }
 
 // ============================================================
@@ -256,61 +232,41 @@ inline void AxisParticle(Particle p, int axis, out float velAxis,
     else                { dStag = dS.z; dCen1 = dC.x; dCen2 = dC.y; velAxis = vel.z; }
 }
 
-void ScatterBucketVelocity(int3 cellGlobal, int3 coordMin)
+// One axis of the bucket stencil. axis is a literal at every call site, so
+// the if-chain, e0/e1/e2, the plane offsets and the tile addresses all fold
+// to constants and DXC can scalarize the 4x3x3 accumulator. The three calls
+// share one range read; their sum arrays have disjoint lifetimes, so the
+// compiler reuses the same 36x2 registers instead of tripling them to 216.
+void ScatterBucketAxis(uint2 range, int3 localCoord, int axis)
 {
-    uint2 range = _ParticlesRangeR[Morton3DEncode(cellGlobal)];
-    if (range.x >= range.y) return;
+    // e0 = staggered axis, e1/e2 = the two centred axes
+    int3 e0, e1, e2;
+    if (axis == 0)      { e0 = int3(1, 0, 0); e1 = int3(0, 1, 0); e2 = int3(0, 0, 1); }
+    else if (axis == 1) { e0 = int3(0, 1, 0); e1 = int3(0, 0, 1); e2 = int3(1, 0, 0); }
+    else                { e0 = int3(0, 0, 1); e1 = int3(1, 0, 0); e2 = int3(0, 1, 0); }
 
-    int3 localCoord = cellGlobal - coordMin;
+    const int planeV = axis * VEL_CELLS;
+    const int planeW = (3 + axis) * VEL_CELLS;
 
-    // [loop] keeps this a real loop so the 36x2 accumulators are reused across
-    // axes rather than tripled to 216.
-    [loop]
-    for (int axis = 0; axis < 3; ++axis)
+    float vsum[36];
+    float wsum[36];
+    [unroll]
+    for (int i = 0; i < 36; ++i)
     {
-        // e0 = staggered axis, e1/e2 = the two centred axes
-        int3 e0, e1, e2;
-        if (axis == 0)      { e0 = int3(1, 0, 0); e1 = int3(0, 1, 0); e2 = int3(0, 0, 1); }
-        else if (axis == 1) { e0 = int3(0, 1, 0); e1 = int3(0, 0, 1); e2 = int3(1, 0, 0); }
-        else                { e0 = int3(0, 0, 1); e1 = int3(1, 0, 0); e2 = int3(0, 1, 0); }
+        vsum[i] = 0.0f;
+        wsum[i] = 0.0f;
+    }
 
-        const int planeV = axis * VEL_CELLS;
-        const int planeW = (3 + axis) * VEL_CELLS;
+    for (uint pid = range.x; pid < range.y; ++pid)
+    {
+        Particle p = _Particles[pid];
+        float velAxis, dStag, dCen1, dCen2;
+        AxisParticle(p, axis, velAxis, dStag, dCen1, dCen2);
 
-        float vsum[36];
-        float wsum[36];
-        [unroll]
-        for (int i = 0; i < 36; ++i)
-        {
-            vsum[i] = 0.0f;
-            wsum[i] = 0.0f;
-        }
+        const float4 ws = StaggerFactors(dStag);
+        const float3 wa = CentreFactors(dCen1);
+        const float3 wb = CentreFactors(dCen2);
 
-        for (uint pid = range.x; pid < range.y; ++pid)
-        {
-            Particle p = _Particles[pid];
-            float velAxis, dStag, dCen1, dCen2;
-            AxisParticle(p, axis, velAxis, dStag, dCen1, dCen2);
-
-            const float4 ws = StaggerFactors(dStag);
-            const float3 wa = CentreFactors(dCen1);
-            const float3 wb = CentreFactors(dCen2);
-
-            [unroll]
-            for (int i0 = 0; i0 < 4; ++i0)
-            [unroll]
-            for (int i1 = 0; i1 < 3; ++i1)
-            [unroll]
-            for (int i2 = 0; i2 < 3; ++i2)
-            {
-                const int c = (i0 * 3 + i1) * 3 + i2;
-                const float w = ws[i0] * wa[i1] * wb[i2];
-                vsum[c] += w * velAxis;
-                wsum[c] += w;
-            }
-        }
-
-        // flush the bucket's 36 targets into the shared tile
         [unroll]
         for (int i0 = 0; i0 < 4; ++i0)
         [unroll]
@@ -319,12 +275,40 @@ void ScatterBucketVelocity(int3 cellGlobal, int3 coordMin)
         for (int i2 = 0; i2 < 3; ++i2)
         {
             const int c = (i0 * 3 + i1) * 3 + i2;
-            const int3 off = (i0 - 1) * e0 + (i1 - 1) * e1 + (i2 - 1) * e2;
-            const int index = VelLocalIdx(localCoord + off);
-            InterlockedAdd(g_dataSum[index + planeV], (int)round(vsum[c] * SCALER));
-            InterlockedAdd(g_dataSum[index + planeW], (int)round(wsum[c] * SCALER));
+            const float w = ws[i0] * wa[i1] * wb[i2];
+            vsum[c] += w * velAxis;
+            wsum[c] += w;
         }
     }
+
+    // flush the bucket's 36 targets into the shared tile
+    [unroll]
+    for (int i0 = 0; i0 < 4; ++i0)
+    [unroll]
+    for (int i1 = 0; i1 < 3; ++i1)
+    [unroll]
+    for (int i2 = 0; i2 < 3; ++i2)
+    {
+        const int c = (i0 * 3 + i1) * 3 + i2;
+        const int3 off = (i0 - 1) * e0 + (i1 - 1) * e1 + (i2 - 1) * e2;
+        const int index = VelLocalIdx(localCoord + off);
+        InterlockedAdd(g_dataSum[index + planeV], (int)round(vsum[c] * SCALER));
+        InterlockedAdd(g_dataSum[index + planeW], (int)round(wsum[c] * SCALER));
+    }
+}
+
+void ScatterBucketVelocity(int3 cellGlobal, int3 coordMin)
+{
+    const uint cellIdx = Morton3DEncode(cellGlobal);
+    const uint rangeEnd = _ParticlesRangeR[cellIdx];
+    const uint rangeBegin = cellIdx == 0 ? 0 : _ParticlesRangeR[cellIdx - 1];
+    if (rangeBegin >= rangeEnd) return;
+
+    const uint2 range = uint2(rangeBegin, rangeEnd);
+    const int3 localCoord = cellGlobal - coordMin;
+    ScatterBucketAxis(range, localCoord, 0);
+    ScatterBucketAxis(range, localCoord, 1);
+    ScatterBucketAxis(range, localCoord, 2);
 }
 
 [numthreads(SPLAT_SIZE, 1, 1)]
@@ -340,14 +324,10 @@ void P2GBucket(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 
     if (range.x < range.y)
     {
-        // 512 source cells, 4 per thread. Bit-reverse the 9-bit cell index so
-        // adjacent lanes work on far-apart cells: neighbouring cells target
-        // heavily overlapping tile cells, and same-address atomics from one
-        // warp serialize. The reversal is a bijection, so coverage is intact.
+        // 512 source cells, 4 per thread
         for (uint i = 0; i < 4; ++i)
         {
-            const uint t = gi + i * SPLAT_SIZE;
-            const uint cellIdx = _PermuteCells ? (reversebits(t) >> 23) : t;
+            const uint cellIdx = gi + i * SPLAT_SIZE;
             const int3 cellLocal = int3(cellIdx & 7u, (cellIdx >> 3) & 7u, (cellIdx >> 6) & 7u);
             ScatterBucketVelocity(coord0 + cellLocal, coordMin);
         }
@@ -365,8 +345,10 @@ void P2GBucket(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 // ============================================================
 void ScatterBucketDensity(int3 cellGlobal, int3 coordMin)
 {
-    uint2 range = _ParticlesRangeR[Morton3DEncode(cellGlobal)];
-    if (range.x >= range.y) return;
+    const uint cellIdx = Morton3DEncode(cellGlobal);
+    const uint rangeEnd = _ParticlesRangeR[cellIdx];
+    const uint rangeBegin = cellIdx == 0 ? 0 : _ParticlesRangeR[cellIdx - 1];
+    if (rangeBegin >= rangeEnd) return;
 
     int3 localCoord = cellGlobal - coordMin;
 
@@ -375,7 +357,7 @@ void ScatterBucketDensity(int3 cellGlobal, int3 coordMin)
     for (int i = 0; i < 27; ++i)
         dsum[i] = 0.0f;
 
-    for (uint pid = range.x; pid < range.y; ++pid)
+    for (uint pid = rangeBegin; pid < rangeEnd; ++pid)
     {
         Particle p = _Particles[pid];
         // packed.x == cellGlobal here, so the Morton decode is redundant.
@@ -423,8 +405,7 @@ void P2GDensityBucket(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         // same cell order as the velocity bucket (see P2GBucket)
         for (uint i = 0; i < 4; ++i)
         {
-            const uint t = gi + i * SPLAT_SIZE;
-            const uint cellIdx = _PermuteCells ? (reversebits(t) >> 23) : t;
+            const uint cellIdx = gi + i * SPLAT_SIZE;
             const int3 cellLocal = int3(cellIdx & 7u, (cellIdx >> 3) & 7u, (cellIdx >> 6) & 7u);
             ScatterBucketDensity(coord0 + cellLocal, coordMin);
         }

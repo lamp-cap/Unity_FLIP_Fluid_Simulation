@@ -21,8 +21,9 @@ RWStructuredBuffer<uint> _ParticlesHashW;
 StructuredBuffer<Particle> _ParticlesR;
 RWStructuredBuffer<Particle> _ParticlesW;
 
-StructuredBuffer<uint2> _ParticlesRangeR;
-RWStructuredBuffer<uint2> _ParticlesRangeW;
+// End-only per-cell ranges: end[cell] is exclusive; begin is end[cell-1].
+StructuredBuffer<uint> _ParticlesRangeR;
+RWStructuredBuffer<uint> _ParticlesRangeW;
 
 RWTexture3D<float> _GridSDFW;
 Texture3D<float> _GridSDFR;
@@ -59,17 +60,19 @@ inline uint GetType(int3 coord)
 [numthreads(GROUP_THREADS_D3)]
 void ClassifyGridPhase (uint3 id : SV_DispatchThreadID)
 {
-    uint2 range = _ParticlesRangeR[Coord2Idx(id)];
+    const uint cellIdx = Coord2Idx(id);
+    const uint rangeEnd = _ParticlesRangeR[cellIdx];
+    const uint rangeBegin = cellIdx == 0 ? 0 : _ParticlesRangeR[cellIdx - 1];
     uint waterCount = 0;
     [loop]
-    for (uint i = range.x; i < range.y; i++)
+    for (uint i = rangeBegin; i < rangeEnd; i++)
     {
         waterCount += UnpackPhase(_ParticlesR[i].packedPosition.y);
     }
     waterCount = min(waterCount, 255u); // keep the count from touching bit 8
 
     uint info = waterCount > 0 ? (GRIDPHASE_WATER_FLAG | waterCount) : 0;
-    if (range.x >= range.y)
+    if (rangeBegin >= rangeEnd)
         info = _GridSDFR[id] >= 0 ? GRIDPHASE_WATER_FLAG : 0;
 
     _GridPhaseW[id] = info;
@@ -224,12 +227,14 @@ void ParticlesCounter (uint id : SV_GroupIndex)
     // barrier / wave op below, so keep them live and let them contribute 0.
     bool inCell = globalIdx < (uint)_NumCells;
 
-    uint2 range = uint2(0, 0);
+    uint rangeEnd = 0;
+    uint rangeBegin = 0;
     int level = -1;
     if (inCell)
     {
         level = _GridSDFR[MortonD3Decode(globalIdx)];
-        range = _ParticlesRangeR[globalIdx];
+        rangeEnd = _ParticlesRangeR[globalIdx];
+        rangeBegin = globalIdx == 0 ? 0 : _ParticlesRangeR[globalIdx - 1];
     }
 
     uint count = 0;
@@ -240,8 +245,8 @@ void ParticlesCounter (uint id : SV_GroupIndex)
     // band cells resample to the 8-per-cell basis.
     if (level >= -Band2 && level < Band2)
     {
-        count = clamp(range.y - range.x, 0, 32);
-        expect = level == 0 ? count : max(8, count);
+        count = clamp(rangeEnd > rangeBegin ? rangeEnd - rangeBegin : 0u, 0u, 32u);
+        expect = level == 0 ? count : max(8u, count);
     }
 
     uint val = expect;
@@ -312,7 +317,7 @@ void ParticlesCounter (uint id : SV_GroupIndex)
     
     if (globalIdx < _NumCells)
     {
-        uint oldPtr = range.x;
+        uint oldPtr = rangeBegin;
         // The scanned total is clamped to _NumParticles (counter + range below),
         // so a cell whose offset runs past the buffer must not write its IDs
         // either — clamp the loop to the same bound to avoid an OOB store.
@@ -321,17 +326,19 @@ void ParticlesCounter (uint id : SV_GroupIndex)
         {
             _ParticlesIDW[offset + j] = j < count ? oldPtr + j : -1; // if need add particle, set -1
         }
-        _ParticlesRangeW[globalIdx] = min(uint2(offset, offset + expect), _NumParticles - 1);
+        _ParticlesRangeW[globalIdx] = min((uint)(offset + expect), (uint)_NumParticles - 1);
     }
 }
 
 [numthreads(GROUP_THREADS_D3)]
 void ResampleParticles (uint3 id : SV_DispatchThreadID)
 {
-    uint2 range = _ParticlesRangeR[Coord2Idx(id)];
-    if (range.x >= range.y) return;
+    const uint cellIdx = Coord2Idx(id);
+    const uint rangeEnd = _ParticlesRangeR[cellIdx];
+    const uint rangeBegin = cellIdx == 0 ? 0 : _ParticlesRangeR[cellIdx - 1];
+    if (rangeBegin >= rangeEnd) return;
     int toAdd = 0;
-    for (uint i = range.x; i < range.y; i++)
+    for (uint i = rangeBegin; i < rangeEnd; i++)
     {
         int pid = _ParticlesIDR[i];
         if (pid == -1)
@@ -346,7 +353,7 @@ void ResampleParticles (uint3 id : SV_DispatchThreadID)
 
     // Spawning only happens when existCount = range length - toAdd < 8, so
     // all arrays below are safely bounded by 8.
-    int existCount = range.y - range.x - toAdd;
+    int existCount = (int)(rangeEnd - rangeBegin) - toAdd;
 
     // Decode the existing positions once. Constant indices + runtime guards
     // keep this in registers; the old code re-decoded Morton codes inside the
@@ -358,7 +365,7 @@ void ResampleParticles (uint3 id : SV_DispatchThreadID)
     {
         if (i < existCount)
         {
-            const int p = _ParticlesIDR[range.x + i];
+            const int p = _ParticlesIDR[rangeBegin + i];
             existPos[i] = DecodePosition(_ParticlesR[p].packedPosition);
         }
         else
@@ -399,7 +406,7 @@ void ResampleParticles (uint3 id : SV_DispatchThreadID)
     // Spawned particles inherit the cell's phase, not the spawner's
     const uint cellPhase = CellIsWater(_GridPhaseR[id]);
 
-    int p = range.x + existCount;
+    int p = rangeBegin + existCount;
     for (int s = 0; s < toAdd; ++s)
     {
         float maxDst = 0.0f;

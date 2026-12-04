@@ -335,23 +335,14 @@ void DotFinal (uint gi : SV_GroupIndex)
 Texture3D<float> _p;
 RWTexture3D<float> _Ap;
 
-// A p, plus the CG scalar p.Ap fused into the same pass (and the same
-// registers, so the two can never come from different dispatches).
-//
-// p.Ap is accumulated in Dirichlet form:
-//     p.Ap = -ih2 * sum_faces k (p_i - p_j)^2
-// Every term is non-negative, so the sum cannot lose its sign to
-// cancellation. The direct form sum p*(A p) does exactly that: in the air
-// |A p| ~ ih2*k*|p| ~ 1.5e5|p|, so once |p| ~ 1 the per-cell terms are ~1e6
-// while their sum is ~1e4 — 8 orders of cancellation, and the sign comes out
-// of the float rounding (observed: pAp flipping positive in violent frames,
-// then alpha = 59 and the pressure blowing up).
-// Each interior face is counted once, by the cell on its +side.
+// A p. The single-phase drivers compute p.Ap with a separate Dot dispatch:
+// free-surface Dirichlet faces contribute |diag| * p_i^2 to the quadratic
+// form but carry no stored off-diagonal, so the fused energy form used by
+// PF_FLIP under-counts it (PF's operator has no Dirichlet faces).
 [numthreads(128, 1, 1)]
 void Laplace (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
 {
     int3 blockBase = gid * 8;
-    float energy = 0;
     [unroll]
     for (int iter = 0; iter < 4; iter++)
     {
@@ -368,20 +359,7 @@ void Laplace (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
         float ace;
         float sum = NeighborSum(_p, _coefficients, coord, ac, ace);
         _Ap[coord] = _ih2 * (ace + sum);
-
-        const float pi = _p[coord];
-        if (IsActive(ac.y)) { const float d = pi - _p[coord - uint3(1, 0, 0)]; energy += ac.y * d * d; }
-        if (IsActive(ac.z)) { const float d = pi - _p[coord - uint3(0, 1, 0)]; energy += ac.z * d * d; }
-        if (IsActive(ac.w)) { const float d = pi - _p[coord - uint3(0, 0, 1)]; energy += ac.w * d * d; }
     }
-
-    energy = WaveActiveSum(energy);
-    if (WaveIsFirstLane())
-        g_warpSums[gi >> 5] = energy;
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0)
-        _dotPartialsW[gid.x + _PartialX * (gid.y + _PartialY * gid.z)] =
-            -_ih2 * ((g_warpSums[0] + g_warpSums[1]) + (g_warpSums[2] + g_warpSums[3]));
 }
 
 // ------------------------------------------------------------------

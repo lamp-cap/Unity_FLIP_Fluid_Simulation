@@ -49,11 +49,6 @@ public class NB_FLIP : MonoBehaviour
     // Logs (rz, pAp, alpha, beta) once per CG iteration (async readback).
     public bool debugSolverDots;
 
-    // A/B: bit-reverse the P2G source-cell order inside each block so a
-    // warp's shared atomics spread over the tile instead of colliding on
-    // neighbouring cells.
-    public bool permuteScatterCells = true;
-
     public DrawType drawType;
 
     public Material meshMat;
@@ -66,7 +61,8 @@ public class NB_FLIP : MonoBehaviour
     
     private readonly GPUDoubleBuffer<uint> _particleID = new();
     private readonly GPUDoubleBuffer<uint> _particleHash = new();
-    private readonly GPUDoubleBuffer<uint2> _gridParticleRange = new();
+    // End-only per-cell ranges (one uint per cell; begin = previous end).
+    private readonly GPUDoubleBuffer<uint> _gridParticleRange = new();
     private readonly GPUBuffer<uint2> _blockParticleRange = new();
     
     private readonly GPUBuffer<uint> _scanFlags = new();
@@ -196,16 +192,16 @@ public class NB_FLIP : MonoBehaviour
         _gridVelocity.Init(GridSize, RenderTextureFormat.ARGBHalf);
         _gridOldVelocity.Init(GridSize, RenderTextureFormat.ARGBHalf);
         _gridTypes.Init(GridSize, RenderTextureFormat.RInt);
-        // The CG working set is full float. Half precision multiplies its
-        // relative error into the CG scalars every iteration; the
-        // preconditioned residual then stalls at ~1e-3 of its initial value
-        // and alpha/beta run away. V (the output) stays half — it is not
-        // read back inside CG.
-        _gridLaplace.Init(GridSize, RenderTextureFormat.RFloat);   // A p
-        _gridP.Init(GridSize, RenderTextureFormat.RFloat);         // direction
-        _gridZ.Init(GridSize, RenderTextureFormat.RFloat);         // M^-1 r
-        _gridResidual.Init(GridSize, RenderTextureFormat.RFloat);  // b - A x
-        _gridPAux.Init(GridSize, RenderTextureFormat.RFloat);      // direction ping-pong
+        // CG working set is half: halving the bytes matters because the
+        // level-0 smoother runs 12 full-res passes per V-cycle and is
+        // bandwidth-bound. Precision floor: the preconditioned residual can
+        // stall around 1e-3 of its initial value; fine for the 1-4 iteration
+        // budget, watch debugSolverDots if you raise pcgIterations.
+        _gridLaplace.Init(GridSize, RenderTextureFormat.RHalf);   // A p
+        _gridP.Init(GridSize, RenderTextureFormat.RHalf);         // direction
+        _gridZ.Init(GridSize, RenderTextureFormat.RHalf);         // M^-1 r
+        _gridResidual.Init(GridSize, RenderTextureFormat.RHalf);  // b - A x
+        _gridPAux.Init(GridSize, RenderTextureFormat.RHalf);      // direction ping-pong
         _gridSDF.Init(GridSize, RenderTextureFormat.RHalf);
         _gridSeed.Init(GridSize, RenderTextureFormat.RInt);
         
@@ -677,8 +673,6 @@ public class NB_FLIP : MonoBehaviour
         cmd.SetComputeBufferParam(cs, kernel, "_WeightsSumW", _gridWeightsTemp);
         cmd.DispatchCompute(cs, kernel, NumGrids / 256, 1, 1);
 
-        cmd.SetComputeIntParam(cs, "_PermuteCells", permuteScatterCells ? 1 : 0);
-
         // velocity + weight: one bucket thread per source cell, 11^3 tile
         kernel = _kernelSplatP2GBucket;
         cmd.SetComputeBufferParam(cs, kernel, "_ParticlesRangeR", _gridParticleRange.Read);
@@ -870,18 +864,12 @@ public class NB_FLIP : MonoBehaviour
             cmd.SetComputeTextureParam(cs, _kernelLaplace, "_p", pIn);
             cmd.SetComputeTextureParam(cs, _kernelLaplace, "_coefficients", _gridCoefficientPymaid[0]);
             cmd.SetComputeTextureParam(cs, _kernelLaplace, "_Ap", _gridLaplace);
-            // The shader still writes its fused Dirichlet-form energy here; we
-            // bind the buffer but ignore it (see the Dot below).
-            cmd.SetComputeBufferParam(cs, _kernelLaplace, "_dotPartialsW", _dotPartials);
             cmd.DispatchCompute(cs, _kernelLaplace, groups.x, groups.y, groups.z);
 
-            // pAp = P . (A P) must be the *direct* dot for a free-surface
-            // operator: the air-side faces contribute |diag| * p_i^2 to p.Ap
-            // but carry no stored face coefficient, so the shader's fused
-            // energy (which only sees stored off-diagonals) under-counts
-            // |p.Ap|. alpha = rz/pAp then overshoots, and more CG iterations
-            // make it worse. PF_FLIP can use the fused form because its
-            // operator has no Dirichlet faces.
+            // pAp = P . (A P). Must be the direct dot for a free-surface
+            // operator: air-side faces contribute |diag| * p_i^2 to p.Ap but
+            // carry no stored face coefficient, so an energy-form dot (as in
+            // PF_FLIP's fully-fluid operator) would under-count |p.Ap|.
             Dot(cmd, 1, pIn, _gridLaplace);
 
             // V += alpha P, R -= alpha Ap, Z = 0 for the next cold cycle

@@ -21,8 +21,10 @@ RWStructuredBuffer<uint> _ParticlesHashW;
 StructuredBuffer<Particle> _ParticlesR;
 RWStructuredBuffer<Particle> _ParticlesW;
 
-StructuredBuffer<uint2> _ParticlesRangeR;
-RWStructuredBuffer<uint2> _ParticlesRangeW;
+// End-only per-cell ranges: the buffer stores the exclusive end of each
+// cell's particle range; begin is the previous cell's end (0 for cell 0).
+StructuredBuffer<uint> _ParticlesRangeR;
+RWStructuredBuffer<uint> _ParticlesRangeW;
 
 RWTexture3D<float> _PressureW;
 
@@ -71,7 +73,7 @@ inline void CountAndRank(uint key, uint numParticles, out uint rank)
     // Leader atomically adds to global counter
     uint base = 0;
     if (leader && key < 0xFFFFFFFFu)
-        InterlockedAdd(_ParticlesRangeW[key].y, result, base);
+        InterlockedAdd(_ParticlesRangeW[key], result, base);
     base = WaveReadLaneAt(base, highLane);
 
     rank = base + localRank;
@@ -113,7 +115,7 @@ void ClearGrid (uint3 id : SV_DispatchThreadID)
 {
     _PressureW[id] = 0.f;
     uint idx = Coord2Idx(id);
-    _ParticlesRangeW[idx] = uint2(0, 0);
+    _ParticlesRangeW[idx] = 0;
 }
 
 [numthreads(GROUP_THREADS_X, 1, 1)]
@@ -127,8 +129,9 @@ void ClearScanFlags(uint3 id : SV_DispatchThreadID)
 
 // ------------------------------------------------------------------
 // ScanRange: exclusive prefix sum over the per-cell counts in
-// _ParticlesRangeW[].y (decoupled look-back), writing start/end:
-//   _ParticlesRangeW[cell] = uint2(start, end),  end == start + count
+// _ParticlesRangeW[] (decoupled look-back), overwriting each count with
+// the inclusive end:  _ParticlesRangeW[cell] = start + count.
+// begin is the previous cell's end, so the buffer halves in size.
 // ------------------------------------------------------------------
 groupshared uint sharedData[16];
 groupshared uint partitionIndex;
@@ -149,7 +152,7 @@ void ScanRange(uint id : SV_GroupIndex)
 
     uint val = 0;
     if (globalIdx < (uint)_NumCells)
-        val = _ParticlesRangeW[globalIdx].y;   // count from Counting
+        val = _ParticlesRangeW[globalIdx];   // count from Counting
 
     uint localInclusive = WavePrefixSum(val) + val;
     if (WaveGetLaneIndex() == 31) sharedData[wid] = localInclusive;
@@ -195,7 +198,7 @@ void ScanRange(uint id : SV_GroupIndex)
     uint offset = sharedPrefix + localInclusive - val + (wid > 0 ? sharedData[wid - 1] : 0);
 
     if (globalIdx < (uint)_NumCells)
-        _ParticlesRangeW[globalIdx] = uint2(offset, offset + val);
+        _ParticlesRangeW[globalIdx] = offset + val;
 }
 
 [numthreads(GROUP_THREADS_X, 1, 1)]
@@ -215,7 +218,8 @@ void Rearrange(uint3 id : SV_DispatchThreadID)
         if (index >= numParticles) break;
 
         uint key = _ParticlesHashR[index];
-        uint dst = _ParticlesRangeR[key].x + _ParticlesIDR[index];
+        uint keyBegin = key == 0 ? 0 : _ParticlesRangeR[key - 1];
+        uint dst = keyBegin + _ParticlesIDR[index];
         _ParticlesW[dst] = _ParticlesR[index];
     }
 }

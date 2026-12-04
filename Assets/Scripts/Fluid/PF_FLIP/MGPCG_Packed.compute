@@ -1,0 +1,358 @@
+#pragma use_dxc
+
+#pragma kernel PackedClearPressure
+#pragma kernel PackedPackPressure
+#pragma kernel PackedPackRhs
+#pragma kernel PackedUnpackPressure
+#pragma kernel PackedPackCoefficients
+#pragma kernel SmoothPackedRed
+#pragma kernel SmoothPackedBlack
+
+// ------------------------------------------------------------------
+// Level-0 packed red/black smoother for PF_FLIP's MGPCG.
+// Separate compute shader; the toggle is read once in Start().
+//
+// 16^3 blocks, half precision, reference-style split:
+//   pressure:   TWO buffers (_PackedRedP, _PackedBlackP); a pass writes
+//               its own (UAV) and reads the opposite one (SRV).
+//   RHS:        ONE buffer, red [0, W), black [W, 2W); SRV in the smoother.
+//   coeffs:     ONE buffer, red [0, 4W), black [4W, 8W); four planes per
+//               colour (diagonal, -x, -y, -z); SRV.
+//
+// Word layout inside a 16^3 block, one colour:
+//   localWord = xhalf + 2*(ly + 16*lz),  xhalf in {0,1}, ly/lz in [0,16)
+//   lane i -> local x = 8*xhalf + parity + 2i,
+//             parity = (colour ^ ly ^ lz) & 1.
+// A row has two words, each holding four same-colour cells. ±x stays
+// inside the block except at the two row ends (and crosses between the
+// half-rows at xhalf 0/1); ±y/±z only leave the block at ly/lz 0 or 15.
+//
+// Dispatch matches the reference: 64 threads per group regardless of
+// block size. Each 16^3 block has 512 words per colour, split into eight
+// 64-word chunks; gid.x = blockX * 8 + chunk.
+// ------------------------------------------------------------------
+
+Texture3D<float4> _coefficients;
+Texture3D<float> _b;
+RWTexture3D<float> _x;
+int3 _size;
+float _h2;
+// Red-black GS relaxation factor: 1.0 = plain GS, >1 over-relaxed.
+float _Omega;
+
+// Pressure: two buffers (reference-style).
+RWStructuredBuffer<uint2> _PackedRedP;
+RWStructuredBuffer<uint2> _PackedBlackP;
+// Selected-colour conversion targets.
+RWStructuredBuffer<uint2> _PackP;
+StructuredBuffer<uint2> _UnpackP;
+
+// RHS: one buffer, halves.
+RWStructuredBuffer<uint2> _PackB;
+StructuredBuffer<uint2> _SmoothB;
+
+// Coefficients: one buffer, halves, four planes per colour.
+RWStructuredBuffer<uint2> _PackC;
+StructuredBuffer<uint2> _SmoothC;
+
+// Smoother pressure bindings (own = UAV, opposite = SRV).
+RWStructuredBuffer<uint2> _SmoothOwnP;
+StructuredBuffer<uint2> _SmoothOppP;
+
+int _PackedColor;
+int _PackedWordCount;
+
+inline bool IsActive(float x) { return abs(x) > 1e-5f; }
+
+uint PackHalf2(float a, float b)
+{
+    return (f32tof16(a) & 0xffffu) | (f32tof16(b) << 16);
+}
+float2 UnpackHalf2(uint v)
+{
+    return float2(f16tof32(v & 0xffffu), f16tof32(v >> 16));
+}
+uint2 PackHalf4(float4 v)
+{
+    return uint2(PackHalf2(v.x, v.y), PackHalf2(v.z, v.w));
+}
+float4 UnpackHalf4(uint2 v)
+{
+    float2 a = UnpackHalf2(v.x);
+    float2 b = UnpackHalf2(v.y);
+    return float4(a.x, a.y, b.x, b.y);
+}
+
+uint PackedBlockX() { return uint(max(_size.x >> 4, 1)); }
+uint PackedBlockY() { return uint(max(_size.y >> 4, 1)); }
+uint PackedBlockZ() { return uint(max(_size.z >> 4, 1)); }
+
+uint PackedBlockLinear(int3 b)
+{
+    return uint(b.x) + PackedBlockX() * (uint(b.y) + PackedBlockY() * uint(b.z));
+}
+
+uint PackedWordInBlock(uint xhalf, int ly, int lz)
+{
+    return xhalf + 2u * uint(ly + 16 * lz);
+}
+
+// 64 threads per group: gid.x = blockX * 8 + chunk, chunk in [0, 8).
+void PackedDecodeGroup(uint3 gid, uint gi,
+                       out int3 block, out uint localWord, out uint xhalf, out int ly, out int lz)
+{
+    uint chunk = gid.x & 7u;
+    uint blockX = gid.x >> 3u;
+    localWord = chunk * 64u + gi;
+    xhalf = localWord & 1u;
+    ly = int((localWord >> 1) & 15u);
+    lz = int(localWord >> 5);
+    block = int3((int)blockX, (int)gid.y, (int)gid.z);
+}
+
+int3 PackedCellOfLane(int3 block, uint xhalf, int ly, int lz, uint color, int lane)
+{
+    int parity = (int(color) ^ ly ^ lz) & 1;
+    return block * 16 + int3(int(xhalf) * 8 + parity + 2 * lane, ly, lz);
+}
+
+bool PackedWordOfCell(int3 cell, out uint word, out uint lane)
+{
+    word = 0u;
+    lane = 0u;
+    if (any(cell < 0) || any(cell >= _size)) return false;
+    int3 b = cell >> 4;
+    int3 l = cell & 15;
+    uint xhalf = uint(l.x >> 3);
+    word = PackedBlockLinear(b) * 512u + PackedWordInBlock(xhalf, l.y, l.z);
+    lane = uint((l.x & 7) >> 1);
+    return true;
+}
+
+bool PackedRowWord(int3 block, uint xhalf, int ly, int lz, out uint word)
+{
+    word = 0u;
+    int3 b = block;
+    if (ly < 0) { b.y -= 1; ly += 16; } else if (ly >= 16) { b.y += 1; ly -= 16; }
+    if (lz < 0) { b.z -= 1; lz += 16; } else if (lz >= 16) { b.z += 1; lz -= 16; }
+    if (b.x < 0 || b.y < 0 || b.z < 0 ||
+        b.x >= (int)PackedBlockX() || b.y >= (int)PackedBlockY() || b.z >= (int)PackedBlockZ())
+        return false;
+    word = PackedBlockLinear(b) * 512u + PackedWordInBlock(xhalf, ly, lz);
+    return true;
+}
+
+float4 PackOwnC(uint word, uint plane, uint color)
+{
+    uint W = uint(_PackedWordCount);
+    return UnpackHalf4(_SmoothC[color * 4u * W + plane * W + word]);
+}
+float4 PackOppC(uint word, uint plane, uint color)
+{
+    uint W = uint(_PackedWordCount);
+    return UnpackHalf4(_SmoothC[(1u - color) * 4u * W + plane * W + word]);
+}
+
+float PackOppPressureAt(int3 cell)
+{
+    uint w, l;
+    if (!PackedWordOfCell(cell, w, l)) return 0.0f;
+    return UnpackHalf4(_SmoothOppP[w])[l];
+}
+
+float PackOppMinusXAt(int3 cell, uint color)
+{
+    uint w, l;
+    if (!PackedWordOfCell(cell, w, l)) return 0.0f;
+    uint W = uint(_PackedWordCount);
+    return UnpackHalf4(_SmoothC[(1u - color) * 4u * W + W + w])[l];
+}
+
+[numthreads(64, 1, 1)]
+void PackedClearPressure(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int3 block;
+    uint localWord, xhalf;
+    int ly, lz;
+    PackedDecodeGroup(gid, gi, block, localWord, xhalf, ly, lz);
+    uint word = PackedBlockLinear(block) * 512u + localWord;
+    _PackedRedP[word] = uint2(0u, 0u);
+    _PackedBlackP[word] = uint2(0u, 0u);
+}
+
+[numthreads(64, 1, 1)]
+void PackedPackPressure(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int3 block;
+    uint localWord, xhalf;
+    int ly, lz;
+    PackedDecodeGroup(gid, gi, block, localWord, xhalf, ly, lz);
+    uint color = uint(_PackedColor);
+    float4 v;
+    [unroll]
+    for (int lane = 0; lane < 4; ++lane)
+        v[lane] = _x[PackedCellOfLane(block, xhalf, ly, lz, color, lane)];
+    _PackP[PackedBlockLinear(block) * 512u + localWord] = PackHalf4(v);
+}
+
+[numthreads(64, 1, 1)]
+void PackedPackRhs(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int3 block;
+    uint localWord, xhalf;
+    int ly, lz;
+    PackedDecodeGroup(gid, gi, block, localWord, xhalf, ly, lz);
+    uint color = uint(_PackedColor);
+    float4 v;
+    [unroll]
+    for (int lane = 0; lane < 4; ++lane)
+        v[lane] = _b[PackedCellOfLane(block, xhalf, ly, lz, color, lane)];
+    _PackB[color * uint(_PackedWordCount) + PackedBlockLinear(block) * 512u + localWord] = PackHalf4(v);
+}
+
+[numthreads(64, 1, 1)]
+void PackedUnpackPressure(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int3 block;
+    uint localWord, xhalf;
+    int ly, lz;
+    PackedDecodeGroup(gid, gi, block, localWord, xhalf, ly, lz);
+    uint color = uint(_PackedColor);
+    float4 v = UnpackHalf4(_UnpackP[PackedBlockLinear(block) * 512u + localWord]);
+    [unroll]
+    for (int lane = 0; lane < 4; ++lane)
+        _x[PackedCellOfLane(block, xhalf, ly, lz, color, lane)] = v[lane];
+}
+
+[numthreads(64, 1, 1)]
+void PackedPackCoefficients(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int3 block;
+    uint localWord, xhalf;
+    int ly, lz;
+    PackedDecodeGroup(gid, gi, block, localWord, xhalf, ly, lz);
+    uint color = uint(_PackedColor);
+    float4 ac[4];
+    [unroll]
+    for (int lane = 0; lane < 4; ++lane)
+        ac[lane] = _coefficients[PackedCellOfLane(block, xhalf, ly, lz, color, lane)];
+
+    float4 p0 = float4(ac[0].x, ac[1].x, ac[2].x, ac[3].x);
+    float4 p1 = float4(ac[0].y, ac[1].y, ac[2].y, ac[3].y);
+    float4 p2 = float4(ac[0].z, ac[1].z, ac[2].z, ac[3].z);
+    float4 p3 = float4(ac[0].w, ac[1].w, ac[2].w, ac[3].w);
+    uint W = uint(_PackedWordCount);
+    uint base = color * 4u * W + PackedBlockLinear(block) * 512u + localWord;
+    _PackC[base] = PackHalf4(p0);
+    _PackC[base + W] = PackHalf4(p1);
+    _PackC[base + 2u * W] = PackHalf4(p2);
+    _PackC[base + 3u * W] = PackHalf4(p3);
+}
+
+void PackedRelax(int3 block, uint localWord, uint xhalf, int ly, int lz, uint color)
+{
+    uint word = PackedBlockLinear(block) * 512u + localWord;
+    uint W = uint(_PackedWordCount);
+
+    float4 diag = PackOwnC(word, 0u, color);
+    float4 sum = 0.0f;
+
+    // -x / +x. Within a row the lane shifts mirror the 8-wide logic; the
+    // row ends fall through PackedWordOfCell, which also handles the
+    // xhalf0/xhalf1 crossing inside the same block.
+    {
+        int parity = (int(color) ^ ly ^ lz) & 1;
+        float4 oppP = UnpackHalf4(_SmoothOppP[word]);
+        float4 oppC = PackOppC(word, 1u, color);
+        float4 ownC = PackOwnC(word, 1u, color);
+        float4 minusP, plusP, plusC;
+        if (parity == 0)
+        {
+            int3 c = PackedCellOfLane(block, xhalf, ly, lz, color, 0) - int3(1, 0, 0);
+            uint w, l;
+            float p = 0.0f, k = 0.0f;
+            if (PackedWordOfCell(c, w, l))
+            {
+                p = UnpackHalf4(_SmoothOppP[w])[l];
+                k = PackOppC(w, 1u, color)[l];
+            }
+            minusP = float4(p, oppP.x, oppP.y, oppP.z);
+            plusP = oppP;
+            plusC = oppC;
+        }
+        else
+        {
+            int3 c = PackedCellOfLane(block, xhalf, ly, lz, color, 3) + int3(1, 0, 0);
+            uint w, l;
+            float p = 0.0f, k = 0.0f;
+            if (PackedWordOfCell(c, w, l))
+            {
+                p = UnpackHalf4(_SmoothOppP[w])[l];
+                k = PackOppC(w, 1u, color)[l];
+            }
+            minusP = oppP;
+            plusP = float4(oppP.y, oppP.z, oppP.w, p);
+            plusC = float4(oppC.y, oppC.z, oppC.w, k);
+        }
+        sum = ownC * minusP + plusC * plusP;
+    }
+
+    // -y / +y
+    {
+        float4 minusP = 0.0f, plusP = 0.0f, plusC = 0.0f;
+        uint w;
+        if (PackedRowWord(block, xhalf, ly - 1, lz, w)) minusP = UnpackHalf4(_SmoothOppP[w]);
+        if (PackedRowWord(block, xhalf, ly + 1, lz, w))
+        {
+            plusP = UnpackHalf4(_SmoothOppP[w]);
+            plusC = PackOppC(w, 2u, color);
+        }
+        sum += PackOwnC(word, 2u, color) * minusP + plusC * plusP;
+    }
+
+    // -z / +z
+    {
+        float4 minusP = 0.0f, plusP = 0.0f, plusC = 0.0f;
+        uint w;
+        if (PackedRowWord(block, xhalf, ly, lz - 1, w)) minusP = UnpackHalf4(_SmoothOppP[w]);
+        if (PackedRowWord(block, xhalf, ly, lz + 1, w))
+        {
+            plusP = UnpackHalf4(_SmoothOppP[w]);
+            plusC = PackOppC(w, 3u, color);
+        }
+        sum += PackOwnC(word, 3u, color) * minusP + plusC * plusP;
+    }
+
+    float4 ownP = UnpackHalf4(_SmoothOwnP[word]);
+    float4 rhs = UnpackHalf4(_SmoothB[color * W + word]);
+    float4 outP = ownP;
+    [unroll]
+    for (int lane = 0; lane < 4; ++lane)
+    {
+        if (!IsActive(diag[lane])) continue;
+        int3 cell = PackedCellOfLane(block, xhalf, ly, lz, color, lane);
+        float target = (_h2 * rhs[lane] - sum[lane]) / diag[lane];
+        outP[lane] = lerp(ownP[lane], target, _Omega);
+    }
+    _SmoothOwnP[word] = PackHalf4(outP);
+}
+
+[numthreads(64, 1, 1)]
+void SmoothPackedRed(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int3 block;
+    uint localWord, xhalf;
+    int ly, lz;
+    PackedDecodeGroup(gid, gi, block, localWord, xhalf, ly, lz);
+    PackedRelax(block, localWord, xhalf, ly, lz, 0u);
+}
+
+[numthreads(64, 1, 1)]
+void SmoothPackedBlack(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int3 block;
+    uint localWord, xhalf;
+    int ly, lz;
+    PackedDecodeGroup(gid, gi, block, localWord, xhalf, ly, lz);
+    PackedRelax(block, localWord, xhalf, ly, lz, 1u);
+}

@@ -28,6 +28,10 @@ public class PhaseFieldFLIP : MonoBehaviour
     
     public ComputeShader mcCs;
     public ComputeShader solverCs;
+    // Level-0 packed smoother module (MGPCG_Packed.compute). Optional: when
+    // packedLevel0 is on, this must be assigned; the choice is made once in
+    // Start() and cannot be switched at runtime.
+    public ComputeShader solverPackedCs;
 
     // A/B: bit-reverse the P2G source-cell order inside each block so a warp's
     // shared atomics spread over the tile instead of colliding on neighbours.
@@ -40,6 +44,11 @@ public class PhaseFieldFLIP : MonoBehaviour
     // `flipness` stays the water side (keeps its serialized value)
     [Range(0, 1)]
     public float airFlipness = 0.9f;
+
+    // Ballistic spray is pure free fall; blend a little ambient air velocity
+    // into it each frame so droplets are dragged by the wind.
+    [Range(0, 1)]
+    public float sprayAirMix = 0.05f;
     [Range(0f, 5f)] 
     public float mouseForce = 1;
     [Range(0f, 5f)] 
@@ -60,7 +69,8 @@ public class PhaseFieldFLIP : MonoBehaviour
     
     private readonly GPUDoubleBuffer<uint> _particleID = new();
     private readonly GPUDoubleBuffer<uint> _particleHash = new();
-    private readonly GPUDoubleBuffer<uint2> _gridParticleRange = new();
+    // End-only per-cell ranges (one uint per cell; begin = previous end).
+    private readonly GPUDoubleBuffer<uint> _gridParticleRange = new();
     private readonly GPUBuffer<uint2> _blockParticleRange = new();
     
     private readonly GPUBuffer<uint> _scanFlags = new();
@@ -95,11 +105,60 @@ public class PhaseFieldFLIP : MonoBehaviour
     private ComputeBuffer _solverDiag;
     private ComputeBuffer _counterBuffer;
 
+    // Level-0 packed red/black smoother state. Pressure holds four
+    // same-color cells per float4 word; coefficients hold four SoA planes
+    // (diagonal, -x, -y, -z) per color. See the packed kernels in
+    // MGPCG.compute.
+    // Reference-style split: pressure uses two buffers (own = UAV, opposite
+    // = SRV); RHS and coefficients use one buffer with red/black halves.
+    private ComputeBuffer _packedRedP;
+    private ComputeBuffer _packedBlackP;
+    private ComputeBuffer _packedB;
+    private ComputeBuffer _packedC;
+    private ComputeShader _packedCs;
+    private bool _usePackedLevel0;
+    private int PackedWordCount => NumGrids / 8;
+
     // PCG iterations per frame. Each one costs a full V-cycle (the
     // preconditioner) plus one Laplace + two dots, so this is the main
     // solver-side knob.
-    [Range(1, 8)]
+    [Range(1, 32)]
     public int pcgIterations = 4;
+
+    // The solver writes one (rz, pAp, alpha, beta) record per iteration into
+    // _solverDiag; size the buffer for this cap and clamp the loops to it
+    // (the serialized value can exceed the old Range).
+    private const int MaxPcgIterations = 32;
+    private int PcgIterations => Mathf.Clamp(pcgIterations, 1, MaxPcgIterations);
+
+    // μ-cycle: 1 = V-cycle, 2 = W-cycle, 3 = F-cycle. A larger μ spends more
+    // coarse-level work (cheap in traffic, levels shrink 8x) to strengthen
+    // the preconditioner for high-density-contrast operators.
+    [Range(1, 3)]
+    public int cycleMu = 1;
+
+    // Red-black GS relaxation factor: 1.0 = plain GS, >1 over-relaxed.
+    // High density contrast tends to dislike the previous 1.2.
+    [Range(0.5f, 1.5f)]
+    public float smootherOmega = 1.0f;
+
+    // Safety clamp on the grid velocity after AddForce (0 = unlimited).
+    // The air phase amplifies pressure errors by the face mobility (~1000),
+    // so one failed solve can otherwise turn into an unrecoverable blow-up.
+    [Range(0f, 500f)]
+    public float maxVelocity = 50f;
+
+    // NOTE: do not project the air/water region means out of the residual.
+    // Those constants are only NEAR-null (weakly coupled across the diffuse
+    // interface), not null; the air-minus-water constant is the pressure jump
+    // holding the free surface up, so projecting it makes CG "converge" while
+    // the liquid falls freely. Only the global constant (the true nullspace
+    // of the all-Neumann operator) is projected.
+
+    // A/B switch: level-0 V-cycle smoothing through the packed red/black
+    // buffers instead of the interleaved pressure texture. Read once in
+    // Start(); changing it at runtime has no effect.
+    public bool packedLevel0 = true;
 
     // Logs the CG scalars once per frame (async readback of _dotBuffer):
     // slot 0/2 are r.z, slot 1 is p.Ap. |r.z| should shrink every iteration.
@@ -163,6 +222,17 @@ public class PhaseFieldFLIP : MonoBehaviour
     private int _kernelUpdateVR;
     private int _kernelUpdateP;
     private int _kernelResidual;
+    private int _kernelResidualSum;
+    private int _kernelProjectResidual;
+
+    // Level-0 packed red/black smoother
+    private int _kernelPackedClearPressure;
+    private int _kernelPackedPackPressure;
+    private int _kernelPackedPackRhs;
+    private int _kernelPackedUnpackPressure;
+    private int _kernelPackedPackCoefficients;
+    private int _kernelPackedSmoothRed;
+    private int _kernelPackedSmoothBlack;
     
     private const int _pGroupThreadsX = ((ParticlesBufferSize) + 127) / 128;
     // Every GROUP_THREADS_D3 kernel dispatched with _gGroupThreads here
@@ -225,10 +295,16 @@ public class PhaseFieldFLIP : MonoBehaviour
         
         for (int i = 0; i < MGLevel; i++)
         {
+            // Pressure and divergence are full float: V is accumulated over
+            // the CG iterations, and PF's velocity update multiplies pressure
+            // errors by the face mobility (up to 1000 in air). Half V noise
+            // there is amplified ~1000x and was the main explosion source.
             _gridPressurePymaid[i] = new GPUTexture3D();
-            _gridPressurePymaid[i].Init(GridSize >> i, RenderTextureFormat.RHalf);
+            _gridPressurePymaid[i].Init(GridSize >> i, RenderTextureFormat.RFloat);
             _gridDivergencePymaid[i] = new GPUTexture3D();
-            _gridDivergencePymaid[i].Init(GridSize >> i, RenderTextureFormat.RHalf);
+            _gridDivergencePymaid[i].Init(GridSize >> i, RenderTextureFormat.RFloat);
+            // Coefficients stay half: face mobilities (1, 2, 1000) are exact
+            // in fp16; only the summed diagonal rounds.
             _gridCoefficientPymaid[i] = new GPUTexture3D();
             _gridCoefficientPymaid[i].Init(GridSize >> i, RenderTextureFormat.ARGBHalf);
         }
@@ -237,12 +313,31 @@ public class PhaseFieldFLIP : MonoBehaviour
         // 0/2: rz ping-pong, 1: pAp — floats (see MGPCG.compute)
         _dotBuffer = new ComputeBuffer(4, sizeof(float));
         // per-iteration (rz, pAp, alpha, beta) records for debugSolverDots
-        _solverDiag = new ComputeBuffer(4 * 8, sizeof(float));
+        _solverDiag = new ComputeBuffer(4 * MaxPcgIterations, sizeof(float));
         // one partial per Dot dispatch group, reduced by DotFinal
         _dotPartials = new ComputeBuffer(
             (GridSize.x / 8) * (GridSize.y / 8) * (GridSize.z / 8), sizeof(float));
         _counterBuffer = new ComputeBuffer(1, sizeof(uint));
         _counterBuffer.SetData(new uint[] { 0 });
+
+        // Level-0 packed smoother is chosen once here; runtime toggles are
+        // ignored. The module lives in a separate compute shader.
+        _usePackedLevel0 = packedLevel0 && solverPackedCs != null;
+        if (packedLevel0 && solverPackedCs == null)
+            Debug.LogWarning("packedLevel0 is enabled but solverPackedCs is not assigned; using the classic level-0 smoother.");
+        if (_usePackedLevel0)
+            Debug.Log("PF_FLIP: level-0 packed red/black smoother enabled.");
+        if (_usePackedLevel0)
+        {
+            _packedCs = solverPackedCs;
+            // Pressure: two buffers. RHS: one buffer, halves. Coefficients:
+            // one buffer, halves, four planes per color.
+            // Every word is 4 x fp16 = one uint2 (8 bytes).
+            _packedRedP = new ComputeBuffer(PackedWordCount, 8);
+            _packedBlackP = new ComputeBuffer(PackedWordCount, 8);
+            _packedB = new ComputeBuffer(PackedWordCount * 2, 8);
+            _packedC = new ComputeBuffer(PackedWordCount * 8, 8);
+        }
 
         _kernelInitParticles = initCs.FindKernel("InitParticles");
         _kernelInitSDF = initCs.FindKernel("InitLevel");
@@ -291,6 +386,19 @@ public class PhaseFieldFLIP : MonoBehaviour
         _kernelUpdateVR = solverCs.FindKernel("UpdateVR");
         _kernelUpdateP = solverCs.FindKernel("UpdateP");
         _kernelResidual = solverCs.FindKernel("Residual");
+        _kernelResidualSum = solverCs.FindKernel("ResidualSum");
+        _kernelProjectResidual = solverCs.FindKernel("ProjectResidual");
+
+        if (_usePackedLevel0)
+        {
+            _kernelPackedClearPressure = _packedCs.FindKernel("PackedClearPressure");
+            _kernelPackedPackPressure = _packedCs.FindKernel("PackedPackPressure");
+            _kernelPackedPackRhs = _packedCs.FindKernel("PackedPackRhs");
+            _kernelPackedUnpackPressure = _packedCs.FindKernel("PackedUnpackPressure");
+            _kernelPackedPackCoefficients = _packedCs.FindKernel("PackedPackCoefficients");
+            _kernelPackedSmoothRed = _packedCs.FindKernel("SmoothPackedRed");
+            _kernelPackedSmoothBlack = _packedCs.FindKernel("SmoothPackedBlack");
+        }
 
         // UnityEditorInternal.RenderDoc.BeginCaptureRenderDoc(EditorWindow.focusedWindow);
         InitParticles();
@@ -444,7 +552,7 @@ public class PhaseFieldFLIP : MonoBehaviour
                 // iteration), pAp is p.Ap (must stay negative for this
                 // negative-definite operator), beta = rz'/rz (must stay < 1).
                 var sb = new System.Text.StringBuilder("PCG");
-                for (int i = 0; i < pcgIterations; i++)
+                for (int i = 0; i < PcgIterations; i++)
                 {
                     int b = i * 4;
                     sb.Append($"\n  it{i}: rz={d[b]:E3} pAp={d[b + 1]:E3} " +
@@ -757,6 +865,7 @@ public class PhaseFieldFLIP : MonoBehaviour
         cmd.SetComputeVectorParam(cs, "_MouseForceParameter", new float4(mouseAxisVelocity * mouseForce, mouseForceRange));
         
         cmd.SetComputeVectorParam(cs, "_Gravity", new Vector4(0f, -9f, 0f, 0f));
+        cmd.SetComputeFloatParam(cs, "_MaxVelocity", maxVelocity);
         kernel = _kernelSplatForce;
         cmd.SetComputeTextureParam(cs, kernel, "_GridTypesR", _gridTypes);
         cmd.SetComputeTextureParam(cs, kernel, "_VelocityOldR", _gridOldVelocity);
@@ -792,6 +901,7 @@ public class PhaseFieldFLIP : MonoBehaviour
         SetParams(cmd, cs);
         cmd.SetComputeFloatParam(cs, "_Flipness", flipness);
         cmd.SetComputeFloatParam(cs, "_AirFlipness", airFlipness);
+        cmd.SetComputeFloatParam(cs, "_SprayAirMix", sprayAirMix);
         int kernel = _kernelG2P;
         cmd.SetComputeBufferParam(cs, kernel, "_CounterR", _counterBuffer);
         cmd.SetComputeTextureParam(cs, kernel, "_VelocityR", _gridVelocity);
@@ -872,12 +982,17 @@ public class PhaseFieldFLIP : MonoBehaviour
         cmd.SetComputeFloatParam(cs, "_h", GridSpacing);
         cmd.SetComputeFloatParam(cs, "_h2", GridSpacing * GridSpacing);
         cmd.SetComputeFloatParam(cs, "_ih2", 1f / GridSpacing / GridSpacing);
+        cmd.SetComputeFloatParam(cs, "_Omega", smootherOmega);
 
         int3 groups = GridSize / 8;
         cmd.SetComputeVectorParam(cs, "_size", new Vector3(GridSize.x, GridSize.y, GridSize.z));
         cmd.SetComputeIntParam(cs, "_PartialX", groups.x);
         cmd.SetComputeIntParam(cs, "_PartialY", groups.y);
         cmd.SetComputeIntParam(cs, "_PartialCount", groups.x * groups.y * groups.z);
+        // Level-0 coefficients are static for the whole solve (Restrict only
+        // writes levels >= 1), so pack them once per frame and reuse them
+        // across every PCG iteration's V-cycle.
+        if (_usePackedLevel0) PackLevel0Coefficients(cmd);
 
         // R = b - A V (V was cleared with the grid, so this is b on entry) and
         // Z = 0: the first V-cycle below is already a cold, linear M^-1.
@@ -887,9 +1002,10 @@ public class PhaseFieldFLIP : MonoBehaviour
         cmd.SetComputeTextureParam(cs, _kernelResidual, "_RW", _gridResidual);
         cmd.SetComputeTextureParam(cs, _kernelResidual, "_ZW", _gridZ);
         cmd.DispatchCompute(cs, _kernelResidual, groups.x, groups.y, groups.z);
+        ProjectResidualMean(cmd);
 
         // Z = M^-1 R, P = Z, rz = r . z
-        MultigridVCycle(cmd);
+        MultigridCycle(cmd, 0, cycleMu);
         cmd.CopyTexture(_gridZ, _gridP);
         Dot(cmd, 0, _gridResidual, _gridZ);
 
@@ -897,7 +1013,7 @@ public class PhaseFieldFLIP : MonoBehaviour
         var pOut = _gridPAux;
         int rzOld = 0;
 
-        for (int iter = 0; iter < pcgIterations; iter++)
+        for (int iter = 0; iter < PcgIterations; iter++)
         {
             int rzNew = rzOld == 0 ? 2 : 0;
 
@@ -921,10 +1037,13 @@ public class PhaseFieldFLIP : MonoBehaviour
             cmd.SetComputeBufferParam(cs, _kernelUpdateVR, "_diagW", _solverDiag);
             cmd.DispatchCompute(cs, _kernelUpdateVR, groups.x, groups.y, groups.z);
 
-            if (iter == pcgIterations - 1) break;
+            if (iter == PcgIterations - 1) break;
+
+            // Remove the nullspace component before the next V-cycle.
+            ProjectResidualMean(cmd);
 
             // Z = M^-1 R, rz_new = r . z, P = Z + beta P
-            MultigridVCycle(cmd);
+            MultigridCycle(cmd, 0, cycleMu);
             Dot(cmd, rzNew, _gridResidual, _gridZ);
 
             cmd.SetComputeIntParam(cs, "_RzOld", rzOld);
@@ -971,43 +1090,78 @@ public class PhaseFieldFLIP : MonoBehaviour
         cmd.DispatchCompute(cs, _kernelDotFinal, 1, 1, 1);
     }
 
-    private void MultigridVCycle(CommandBuffer cmd)
+    // Remove a constant nullspace component of R. PF's pressure operator is
+    // all-Neumann (every in-domain cell is FLUID), so a global constant is in
+    // its nullspace; the V-cycle cannot reduce it and CG stalls. With
+    // regionProjection on, the air and water means are removed separately —
+    // those modes are only NEAR-null, so that changes the solution (see the
+    // field comment); with it off (default) everything lands in the "water"
+    // bucket and only the global mean is removed.
+    private void ProjectResidualMean(CommandBuffer cmd)
     {
         var cs = solverCs;
+        int3 groups = GridSize / 8;
 
+        cmd.SetComputeTextureParam(cs, _kernelResidualSum, "_RW", _gridResidual);
+        cmd.SetComputeBufferParam(cs, _kernelResidualSum, "_dotPartialsW", _dotPartials);
+        cmd.DispatchCompute(cs, _kernelResidualSum, groups.x, groups.y, groups.z);
+        DotFinal(cmd, 3);
+
+        cmd.SetComputeTextureParam(cs, _kernelProjectResidual, "_RW", _gridResidual);
+        cmd.SetComputeBufferParam(cs, _kernelProjectResidual, "_counterR", _dotBuffer);
+        cmd.DispatchCompute(cs, _kernelProjectResidual, groups.x, groups.y, groups.z);
+    }
+
+    // μ-cycle (1 = V, 2 = W, 3 = F). A coarse solve is just
+    // Restrict -> recurse -> Prolongate; Restrict recomputes the coarse RHS
+    // from the current fine residual and zeroes the coarse pressure, so
+    // calling it again after a Prolongate is a valid second coarse solve.
+    // Each recursive solve is symmetric, so the μ-cycle prerequisite for CG
+    // (symmetric M^-1) still holds.
+    private void MultigridCycle(CommandBuffer cmd, int level, int mu)
+    {
+        var cs = solverCs;
         int top = MGLevel - 1;
-        for (int i = 0; i < top; i++)
-        {
-            int3 res = GridSize >> i;
-            cmd.SetComputeVectorParam(cs, "_size", new Vector3(res.x, res.y, res.z));
-            PreSmooth(cmd, 3, i);
+        int3 res = GridSize >> level;
+        cmd.SetComputeVectorParam(cs, "_size", new Vector3(res.x, res.y, res.z));
 
-            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_af", _gridCoefficientPymaid[i]);
-            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_ac", _gridCoefficientPymaid[i + 1]);
-            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_rf", MgRhs(i));
-            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_rc", _gridDivergencePymaid[i + 1]);
-            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_efR", MgPressure(i));
-            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_ecW", _gridPressurePymaid[i + 1]);
+        if (level == top)
+        {
+            cmd.SetComputeTextureParam(cs, _kernelSymmetricSmooth, "_x", _gridPressurePymaid[top]);
+            cmd.SetComputeTextureParam(cs, _kernelSymmetricSmooth, "_b", _gridDivergencePymaid[top]);
+            cmd.SetComputeTextureParam(cs, _kernelSymmetricSmooth, "_coefficients", _gridCoefficientPymaid[top]);
+            cmd.DispatchCompute(cs, _kernelSymmetricSmooth, 1, 1, 1);
+            return;
+        }
+
+        if (level == 0 && _usePackedLevel0) PackedPreSmooth(cmd);
+        else PreSmooth(cmd, 3, level);
+
+        for (int k = 0; k < mu; k++)
+        {
+            cmd.SetComputeVectorParam(cs, "_size", new Vector3(res.x, res.y, res.z));
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_af", _gridCoefficientPymaid[level]);
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_ac", _gridCoefficientPymaid[level + 1]);
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_rf", MgRhs(level));
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_rc", _gridDivergencePymaid[level + 1]);
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_efR", MgPressure(level));
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_ecW", _gridPressurePymaid[level + 1]);
             cmd.DispatchCompute(cs, _kernelRestrict,
                 res.x / 16, res.y / 16, res.z / 16);
-        }
 
-        cmd.SetComputeTextureParam(cs, _kernelSymmetricSmooth, "_x", _gridPressurePymaid[top]);
-        cmd.SetComputeTextureParam(cs, _kernelSymmetricSmooth, "_b", _gridDivergencePymaid[top]);
-        cmd.SetComputeTextureParam(cs, _kernelSymmetricSmooth, "_coefficients", _gridCoefficientPymaid[top]);
-        cmd.DispatchCompute(cs, _kernelSymmetricSmooth, 1, 1, 1);
+            MultigridCycle(cmd, level + 1, mu);
 
-        for (int i = top - 1; i >= 0; i--)
-        {
-            int3 res = GridSize >> i;
             cmd.SetComputeVectorParam(cs, "_size", new Vector3(res.x, res.y, res.z));
-            cmd.SetComputeTextureParam(cs, _kernelProlongate, "_af", _gridCoefficientPymaid[i]);
-            cmd.SetComputeTextureParam(cs, _kernelProlongate, "_efW", MgPressure(i));
-            cmd.SetComputeTextureParam(cs, _kernelProlongate, "_ecR", _gridPressurePymaid[i + 1]);
+            cmd.SetComputeTextureParam(cs, _kernelProlongate, "_af", _gridCoefficientPymaid[level]);
+            cmd.SetComputeTextureParam(cs, _kernelProlongate, "_efW", MgPressure(level));
+            cmd.SetComputeTextureParam(cs, _kernelProlongate, "_ecR", _gridPressurePymaid[level + 1]);
             cmd.DispatchCompute(cs, _kernelProlongate,
                 res.x / 8, res.y / 8, res.z / 8);
-            PostSmooth(cmd, 3, i);
         }
+
+        cmd.SetComputeVectorParam(cs, "_size", new Vector3(res.x, res.y, res.z));
+        if (level == 0 && _usePackedLevel0) PackedPostSmooth(cmd);
+        else PostSmooth(cmd, 3, level);
     }
 
     private void PreSmooth(CommandBuffer cmd, int iter, int level)
@@ -1049,6 +1203,135 @@ public class PhaseFieldFLIP : MonoBehaviour
                 res.x / 8, res.y / 8, res.z / 8);
         }
     }
+    // ------------------------------------------------------------------
+    // Level-0 packed red/black smoother. Pressure is converted to/from the
+    // packed per-color layout around the two level-0 smoothing blocks; the
+    // rest of the V-cycle (Restrict, coarse levels, Prolongate) stays
+    // interleaved. Coefficients are packed once per frame in MGPCG().
+    // ------------------------------------------------------------------
+    // 64 threads per packed group. Each 16^3 block has 512 words per
+    // colour, split into eight 64-word chunks (gid.x = blockX * 8 + chunk).
+    private int3 PackedWordGroups =>
+        new int3((GridSize.x / 16) * 8, GridSize.y / 16, GridSize.z / 16);
+
+    private void PackLevel0Coefficients(CommandBuffer cmd)
+    {
+        var cs = _packedCs;
+        int3 groups = PackedWordGroups;
+        cmd.SetComputeVectorParam(cs, "_size", new Vector3(GridSize.x, GridSize.y, GridSize.z));
+        cmd.SetComputeIntParam(cs, "_PackedWordCount", PackedWordCount);
+        cmd.SetComputeTextureParam(cs, _kernelPackedPackCoefficients, "_coefficients", _gridCoefficientPymaid[0]);
+        cmd.SetComputeBufferParam(cs, _kernelPackedPackCoefficients, "_PackC", _packedC);
+        for (int color = 0; color < 2; color++)
+        {
+            cmd.SetComputeIntParam(cs, "_PackedColor", color);
+            cmd.DispatchCompute(cs, _kernelPackedPackCoefficients, groups.x, groups.y, groups.z);
+        }
+    }
+
+    private void PackedPreSmooth(CommandBuffer cmd)
+    {
+        var cs = _packedCs;
+        int3 groups = PackedWordGroups;
+        cmd.SetComputeVectorParam(cs, "_size", new Vector3(GridSize.x, GridSize.y, GridSize.z));
+        cmd.SetComputeIntParam(cs, "_PackedWordCount", PackedWordCount);
+        cmd.SetComputeFloatParam(cs, "_h2", GridSpacing * GridSpacing);
+        cmd.SetComputeFloatParam(cs, "_Omega", smootherOmega);
+
+        // Z is zero on entry to a V-cycle (Residual / UpdateVR clear it), so
+        // clear both halves of the packed pressure instead of packing it. The
+        // RHS is packed once here and reused by the post-smooth.
+        cmd.SetComputeBufferParam(cs, _kernelPackedClearPressure, "_PackedRedP", _packedRedP);
+        cmd.SetComputeBufferParam(cs, _kernelPackedClearPressure, "_PackedBlackP", _packedBlackP);
+        cmd.DispatchCompute(cs, _kernelPackedClearPressure, groups.x, groups.y, groups.z);
+        PackPackedRhs(cmd);
+
+        for (int i = 0; i < 3; i++)
+        {
+            DispatchPackedSmooth(cmd, 0);
+            DispatchPackedSmooth(cmd, 1);
+        }
+
+        UnpackPackedPressure(cmd);
+    }
+
+    private void PackedPostSmooth(CommandBuffer cmd)
+    {
+        var cs = _packedCs;
+        int3 groups = PackedWordGroups;
+        cmd.SetComputeVectorParam(cs, "_size", new Vector3(GridSize.x, GridSize.y, GridSize.z));
+        cmd.SetComputeIntParam(cs, "_PackedWordCount", PackedWordCount);
+        cmd.SetComputeFloatParam(cs, "_h2", GridSpacing * GridSpacing);
+        cmd.SetComputeFloatParam(cs, "_Omega", smootherOmega);
+
+        // Prolongate wrote the interleaved Z; pack it and smooth again.
+        PackPackedPressure(cmd);
+
+        // Adjoint of the pre-smooth order (R,B) is (B,R); CG needs the
+        // V-cycle to stay symmetric.
+        for (int i = 0; i < 3; i++)
+        {
+            DispatchPackedSmooth(cmd, 1);
+            DispatchPackedSmooth(cmd, 0);
+        }
+
+        UnpackPackedPressure(cmd);
+    }
+
+    // color 0 = red pass (own red, opposite black), 1 = black pass.
+    private void DispatchPackedSmooth(CommandBuffer cmd, int color)
+    {
+        var cs = _packedCs;
+        int3 groups = PackedWordGroups;
+        int kernel = color == 0 ? _kernelPackedSmoothRed : _kernelPackedSmoothBlack;
+        cmd.SetComputeBufferParam(cs, kernel, "_SmoothOwnP", color == 0 ? _packedRedP : _packedBlackP);
+        cmd.SetComputeBufferParam(cs, kernel, "_SmoothOppP", color == 0 ? _packedBlackP : _packedRedP);
+        cmd.SetComputeBufferParam(cs, kernel, "_SmoothB", _packedB);
+        cmd.SetComputeBufferParam(cs, kernel, "_SmoothC", _packedC);
+        cmd.DispatchCompute(cs, kernel, groups.x, groups.y, groups.z);
+    }
+
+    private void PackPackedRhs(CommandBuffer cmd)
+    {
+        var cs = _packedCs;
+        int3 groups = PackedWordGroups;
+        cmd.SetComputeTextureParam(cs, _kernelPackedPackRhs, "_b", MgRhs(0));
+        cmd.SetComputeBufferParam(cs, _kernelPackedPackRhs, "_PackB", _packedB);
+        for (int color = 0; color < 2; color++)
+        {
+            cmd.SetComputeIntParam(cs, "_PackedColor", color);
+            cmd.DispatchCompute(cs, _kernelPackedPackRhs, groups.x, groups.y, groups.z);
+        }
+    }
+
+    private void PackPackedPressure(CommandBuffer cmd)
+    {
+        var cs = _packedCs;
+        int3 groups = PackedWordGroups;
+        cmd.SetComputeTextureParam(cs, _kernelPackedPackPressure, "_x", _gridZ);
+        for (int color = 0; color < 2; color++)
+        {
+            cmd.SetComputeIntParam(cs, "_PackedColor", color);
+            cmd.SetComputeBufferParam(cs, _kernelPackedPackPressure, "_PackP",
+                color == 0 ? _packedRedP : _packedBlackP);
+            cmd.DispatchCompute(cs, _kernelPackedPackPressure, groups.x, groups.y, groups.z);
+        }
+    }
+
+    private void UnpackPackedPressure(CommandBuffer cmd)
+    {
+        var cs = _packedCs;
+        int3 groups = PackedWordGroups;
+        cmd.SetComputeTextureParam(cs, _kernelPackedUnpackPressure, "_x", _gridZ);
+        for (int color = 0; color < 2; color++)
+        {
+            cmd.SetComputeIntParam(cs, "_PackedColor", color);
+            cmd.SetComputeBufferParam(cs, _kernelPackedUnpackPressure, "_UnpackP",
+                color == 0 ? _packedRedP : _packedBlackP);
+            cmd.DispatchCompute(cs, _kernelPackedUnpackPressure, groups.x, groups.y, groups.z);
+        }
+    }
+
     private void SetParams(CommandBuffer cmd, ComputeShader cs)
     {
         cmd.SetComputeVectorParam(cs, "_GridMin", new Vector3(0, 0, 0));
@@ -1103,6 +1386,10 @@ public class PhaseFieldFLIP : MonoBehaviour
         _dotBuffer.Dispose();
         _dotPartials.Dispose();
         _solverDiag.Dispose();
+        _packedRedP?.Dispose();
+        _packedBlackP?.Dispose();
+        _packedB?.Dispose();
+        _packedC?.Dispose();
 
         _particleRenderingBufferWithArgs.Dispose();
         

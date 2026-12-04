@@ -335,4 +335,43 @@ inline float3 SampleGridMassWeighted(float3 pos, Texture3D<float4> gridData, Tex
                   SampleAxisMassWeighted(pos, 2, gridData, gridPhase));
 }
 
+// Air-biased sibling of the mass-weighted sample. A free-fall spray droplet
+// sits in a water-flagged cell whose stored velocity is dominated by its own
+// 1000:1 water mass, so the mass-weighted sample cannot see the surrounding
+// wind. Weighting air-flagged cells 1000x instead puts the ambient air
+// velocity at the droplet's position; if the whole footprint is water-flagged
+// it degenerates to an unweighted average (still the water velocity).
+inline float SampleAxisAirWeighted(float3 pos, int axis, Texture3D<float4> gridData, Texture3D<uint> gridPhase)
+{
+    float3 offset = 0;
+    offset[axis] = 0.5f;
+    const float3 uvw = pos * _InvCellSize + offset;
+    const int3 lo = clamp((int3)floor(uvw - 0.5f), 0, _GridSize - 2);
+    const float3 f = saturate(uvw - 0.5f - (float3)lo);
+
+    float num = 0;
+    float den = 0;
+    [unroll]
+    for (int dz = 0; dz < 2; ++dz)
+    [unroll]
+    for (int dy = 0; dy < 2; ++dy)
+    [unroll]
+    for (int dx = 0; dx < 2; ++dx)
+    {
+        const int3 c = lo + int3(dx, dy, dz);
+        const float w = (dx ? f.x : 1 - f.x) * (dy ? f.y : 1 - f.y) * (dz ? f.z : 1 - f.z);
+        const float rho = CellIsWater(gridPhase[c]) ? 1.0 : 1000.0;
+        num += w * rho * gridData[c][axis];
+        den += w * rho;
+    }
+    return num / den;
+}
+
+inline float3 SampleGridAirWeighted(float3 pos, Texture3D<float4> gridData, Texture3D<uint> gridPhase)
+{
+    return float3(SampleAxisAirWeighted(pos, 0, gridData, gridPhase),
+                  SampleAxisAirWeighted(pos, 1, gridData, gridPhase),
+                  SampleAxisAirWeighted(pos, 2, gridData, gridPhase));
+}
+
 #endif // FLIP_UTILS_HLSL
