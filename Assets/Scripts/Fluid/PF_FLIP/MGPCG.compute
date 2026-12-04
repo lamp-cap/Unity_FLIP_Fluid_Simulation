@@ -440,8 +440,15 @@ void UpdateVR (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
     // fluid) rz and pAp are both exactly 0, so this is a 0/0 — reject it and
     // let the frame be a no-op instead of writing NaN into every cell.
     float alpha = _counterR[_RzOld] / _counterR[1];
-    if (!(alpha > 0.0f && alpha < 1e3f))
+    if (!(alpha > 0.0f))
         alpha = 0.0f;
+
+    // Damp the step. alpha ~ 1 means M^-1 is doing its job; alpha grows when
+    // the preconditioner under-solves (rough frames), and an unclamped step
+    // of 5-10x swings the pressure hard enough that the air (k = 1000)
+    // turns the error into velocity noise. Capping at 2 keeps every extra
+    // iteration within the same order as the V-cycle it was built from.
+    alpha = min(alpha, 2.0f);
 
     // Diagnostic: rz / pAp / alpha of this iteration, one record per step.
     if (all(gid == uint3(0, 0, 0)) && gi == 0)

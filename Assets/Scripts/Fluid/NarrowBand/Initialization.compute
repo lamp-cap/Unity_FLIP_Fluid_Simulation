@@ -167,7 +167,11 @@ void ParticlesCounter (uint id : SV_GroupIndex)
                 if (pid < _NumPartitions - 1)
                     InterlockedAdd(_PartitionScanDescriptors[pid + 1], FLAG_AGGREGATE | (lookbackReduction << 2));
 
-                sharedPrefix = lookbackReduction - aggregate;
+                // lookbackReduction is already the EXCLUSIVE prefix for this
+                // partition — subtracting our own aggregate shifted every
+                // partition's writes onto its predecessor's tail and silently
+                // corrupted the init spawns (striped holes in the band)
+                sharedPrefix = lookbackReduction;
                 break;
             }
 
@@ -188,15 +192,18 @@ void ParticlesCounter (uint id : SV_GroupIndex)
     
     // total count
     if (pid == _NumPartitions - 1 && id == 0) {
-        _CounterW[0] = sharedPrefix + aggregate;
+        _CounterW[0] = min(sharedPrefix + aggregate, _NumParticles);
     }
-    
+
     if (globalIdx < _NumCells)
     {
-        for (int j = 0; j < expect; j++)
+        // same capacity clamp as the steady counter — never announce or
+        // store ranges past the particle buffer
+        int writeEnd = (int)min((uint)(offset + expect), (uint)_NumParticles) - offset;
+        for (int j = 0; j < writeEnd; j++)
         {
             _ParticlesIDW[offset + j] = -1; // if need add particle, set -1
         }
-        _ParticlesRangeW[globalIdx] = uint2(offset, offset + expect);
+        _ParticlesRangeW[globalIdx] = min(uint2(offset, offset + expect), _NumParticles - 1);
     }
 }

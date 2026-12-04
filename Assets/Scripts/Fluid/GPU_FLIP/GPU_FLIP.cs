@@ -40,6 +40,14 @@ public class GPU_FLIP : MonoBehaviour
     [Range(0, 2)]
     public float threshold = 0.5f;
 
+    // Fixed PCG budget. Each iteration costs one full V-cycle (the
+    // preconditioner) plus one Laplace + two dots — the main solver knob.
+    [Range(1, 8)]
+    public int pcgIterations = 4;
+
+    // Logs (rz, pAp, alpha, beta) once per CG iteration (async readback).
+    public bool debugSolverDots;
+
     public DrawType drawType;
 
     public Material meshMat;
@@ -63,15 +71,23 @@ public class GPU_FLIP : MonoBehaviour
     private readonly GPUTexture3D[] _gridCoefficientPymaid = new GPUTexture3D[MGLevel];
     private readonly GPUTexture3D[] _gridDivergencePymaid = new GPUTexture3D[MGLevel];
     private readonly GPUTexture3D[] _gridPressurePymaid = new GPUTexture3D[MGLevel];
-    private readonly GPUTexture3D _gridLaplace = new();
-    private readonly GPUTexture3D _gridP = new();
-    
+    // PCG working set, full-res float (half precision stalls the CG scalars
+    // once the preconditioned residual is ~1e-3 of its initial value; see the
+    // note in PhaseFieldFLIP.cs). V itself stays in _gridPressurePymaid[0].
+    private readonly GPUTexture3D _gridLaplace = new();   // A p
+    private readonly GPUTexture3D _gridP = new();         // direction
+    private readonly GPUTexture3D _gridZ = new();         // M^-1 r (V-cycle level 0)
+    private readonly GPUTexture3D _gridResidual = new();  // b - A x
+    private readonly GPUTexture3D _gridPAux = new();      // direction ping-pong
+
     private ComputeBuffer globalHist;
     private ComputeBuffer passHist;
     private ComputeBuffer _argsBuffer;
     private ComputeBuffer _verticesBuffer;
-    
+
     private ComputeBuffer _dotBuffer;
+    private ComputeBuffer _dotPartials;
+    private ComputeBuffer _solverDiag;
     
     private const int NumParticles = 256 * 128 * 128;
     private static readonly int3 GridSize = new int3(256, 128, 128);
@@ -102,7 +118,20 @@ public class GPU_FLIP : MonoBehaviour
     private int _kernelAdvection;
 
     private int _kernelRendering;
-    
+
+    // MGPCG.compute kernels (found by name: the PCG path reorders them)
+    private int _kernelSmoothRed;
+    private int _kernelSmoothBlack;
+    private int _kernelRestrict;
+    private int _kernelProlongate;
+    private int _kernelSymmetricSmooth;
+    private int _kernelDot;
+    private int _kernelDotFinal;
+    private int _kernelLaplace;
+    private int _kernelUpdateVR;
+    private int _kernelUpdateP;
+    private int _kernelResidual;
+
     private const int PGroupThreadsX = (NumParticles + 127) / 128;
     private readonly int3 _gGroupThreads = (GridSize + new int3(7, 3, 3)) / new int3(8, 4, 4);
     
@@ -140,8 +169,16 @@ public class GPU_FLIP : MonoBehaviour
         _gridVelocity.Init(GridSize, RenderTextureFormat.ARGBHalf);
         _gridOldVelocity.Init(GridSize, RenderTextureFormat.ARGBHalf);
         _gridTypes.Init(GridSize, RenderTextureFormat.RInt);
-        _gridLaplace.Init(GridSize, RenderTextureFormat.RHalf);
-        _gridP.Init(GridSize, RenderTextureFormat.RHalf);
+        // The CG working set is full float. Half precision multiplies its
+        // relative error into the CG scalars every iteration; the
+        // preconditioned residual then stalls at ~1e-3 of its initial value
+        // and alpha/beta run away. V (the output) stays half — it is not
+        // read back inside CG.
+        _gridLaplace.Init(GridSize, RenderTextureFormat.RFloat);   // A p
+        _gridP.Init(GridSize, RenderTextureFormat.RFloat);         // direction
+        _gridZ.Init(GridSize, RenderTextureFormat.RFloat);         // M^-1 r
+        _gridResidual.Init(GridSize, RenderTextureFormat.RFloat);  // b - A x
+        _gridPAux.Init(GridSize, RenderTextureFormat.RFloat);      // direction ping-pong
         
         for (int i = 0; i < MGLevel; i++)
         {
@@ -154,8 +191,14 @@ public class GPU_FLIP : MonoBehaviour
         }
         
         _gridWeightsTemp.Init(NumGrids * 7);
-        _dotBuffer = new ComputeBuffer(2, sizeof(uint));
-        
+        // 0/2: rz ping-pong, 1: pAp — floats (see MGPCG.compute)
+        _dotBuffer = new ComputeBuffer(4, sizeof(float));
+        // per-iteration (rz, pAp, alpha, beta) records for debugSolverDots
+        _solverDiag = new ComputeBuffer(4 * 8, sizeof(float));
+        // one partial per Dot dispatch group, reduced by DotFinal
+        _dotPartials = new ComputeBuffer(
+            (GridSize.x / 8) * (GridSize.y / 8) * (GridSize.z / 8), sizeof(float));
+
         globalHist = new ComputeBuffer(k_radix * k_radixPasses, 4);
         passHist = new ComputeBuffer(k_radix * DivRoundUp(NumParticles, k_partitionSize) * k_radixPasses, 4);
         
@@ -186,6 +229,18 @@ public class GPU_FLIP : MonoBehaviour
         _kernelAdvection = G2PCs.FindKernel("Advection");
         
         _kernelRendering = initCs.FindKernel("PrepareForRendering");
+
+        _kernelSmoothRed = solverCs.FindKernel("SmoothRed");
+        _kernelSmoothBlack = solverCs.FindKernel("SmoothBlack");
+        _kernelRestrict = solverCs.FindKernel("Restrict");
+        _kernelProlongate = solverCs.FindKernel("Prolongate");
+        _kernelSymmetricSmooth = solverCs.FindKernel("SymmetricSmooth");
+        _kernelDot = solverCs.FindKernel("Dot");
+        _kernelDotFinal = solverCs.FindKernel("DotFinal");
+        _kernelLaplace = solverCs.FindKernel("Laplace");
+        _kernelUpdateVR = solverCs.FindKernel("UpdateVR");
+        _kernelUpdateP = solverCs.FindKernel("UpdateP");
+        _kernelResidual = solverCs.FindKernel("Residual");
 
         InitParticles();
         
@@ -300,6 +355,24 @@ public class GPU_FLIP : MonoBehaviour
         Graphics.ExecuteCommandBuffer(cmd);
         cmd.Clear();
         CommandBufferPool.Release(cmd);
+
+        if (debugSolverDots)
+            AsyncGPUReadback.Request(_solverDiag, request =>
+            {
+                if (request.hasError) return;
+                var d = request.GetData<float>();
+                // One record per CG step: rz is r.z (must shrink every
+                // iteration), pAp is p.Ap (must stay negative for this
+                // negative-definite operator), beta = rz'/rz (must stay < 1).
+                var sb = new System.Text.StringBuilder("PCG");
+                for (int i = 0; i < pcgIterations; i++)
+                {
+                    int b = i * 4;
+                    sb.Append($"\n  it{i}: rz={d[b]:E3} pAp={d[b + 1]:E3} " +
+                              $"alpha={d[b + 2]:F4} beta={d[b + 3]:F4}");
+                }
+                Debug.Log(sb.ToString());
+            });
     }
 
     private void InitParticles()
@@ -561,120 +634,205 @@ public class GPU_FLIP : MonoBehaviour
         
     }
 
+    // Level 0 of the V-cycle works on the CG *correction* (Z) with the
+    // residual (R) as its right-hand side, so the cycle applies a fixed
+    // linear M^-1 to r. The solution V lives in _gridPressurePymaid[0] and is
+    // only touched by the CG update and the velocity projection.
+    private GPUTexture3D MgPressure(int level) => level == 0 ? _gridZ : _gridPressurePymaid[level];
+    private GPUTexture3D MgRhs(int level) => level == 0 ? _gridResidual : _gridDivergencePymaid[level];
+
     private void MGPCG(CommandBuffer cmd)
     {
         var cs = solverCs;
-        
+
         cmd.SetComputeFloatParam(cs, "_h", GridSpacing);
         cmd.SetComputeFloatParam(cs, "_h2", GridSpacing * GridSpacing);
         cmd.SetComputeFloatParam(cs, "_ih2", 1f / GridSpacing / GridSpacing);
-        
-        // Multigrid preconditioner
+
+        int3 groups = GridSize / 8;
+        cmd.SetComputeVectorParam(cs, "_size", new Vector3(GridSize.x, GridSize.y, GridSize.z));
+        cmd.SetComputeIntParam(cs, "_PartialX", groups.x);
+        cmd.SetComputeIntParam(cs, "_PartialY", groups.y);
+        cmd.SetComputeIntParam(cs, "_PartialCount", groups.x * groups.y * groups.z);
+
+        // R = b - A V and Z = 0: the first V-cycle below is already a cold,
+        // linear M^-1. V may be warm-started (GPU_FLIP clears it per frame,
+        // but the residual is computed from whatever V holds).
+        cmd.SetComputeTextureParam(cs, _kernelResidual, "_pressure", _gridPressurePymaid[0]);
+        cmd.SetComputeTextureParam(cs, _kernelResidual, "_b", _gridDivergencePymaid[0]);
+        cmd.SetComputeTextureParam(cs, _kernelResidual, "_coefficients", _gridCoefficientPymaid[0]);
+        cmd.SetComputeTextureParam(cs, _kernelResidual, "_RW", _gridResidual);
+        cmd.SetComputeTextureParam(cs, _kernelResidual, "_ZW", _gridZ);
+        cmd.DispatchCompute(cs, _kernelResidual, groups.x, groups.y, groups.z);
+
+        // Z = M^-1 R, P = Z, rz = r . z
+        MultigridVCycle(cmd);
+        cmd.CopyTexture(_gridZ, _gridP);
+        Dot(cmd, 0, _gridResidual, _gridZ);
+
+        var pIn = _gridP;
+        var pOut = _gridPAux;
+        int rzOld = 0;
+
+        for (int iter = 0; iter < pcgIterations; iter++)
+        {
+            int rzNew = rzOld == 0 ? 2 : 0;
+
+            // Ap = A P
+            cmd.SetComputeTextureParam(cs, _kernelLaplace, "_p", pIn);
+            cmd.SetComputeTextureParam(cs, _kernelLaplace, "_coefficients", _gridCoefficientPymaid[0]);
+            cmd.SetComputeTextureParam(cs, _kernelLaplace, "_Ap", _gridLaplace);
+            // The shader still writes its fused Dirichlet-form energy here; we
+            // bind the buffer but ignore it (see the Dot below).
+            cmd.SetComputeBufferParam(cs, _kernelLaplace, "_dotPartialsW", _dotPartials);
+            cmd.DispatchCompute(cs, _kernelLaplace, groups.x, groups.y, groups.z);
+
+            // pAp = P . (A P) must be the *direct* dot for a free-surface
+            // operator: the air-side faces contribute |diag| * p_i^2 to p.Ap
+            // but carry no stored face coefficient, so the shader's fused
+            // energy (which only sees stored off-diagonals) under-counts
+            // |p.Ap|. alpha = rz/pAp then overshoots, and more CG iterations
+            // make it worse. PF_FLIP can use the fused form because its
+            // operator has no Dirichlet faces.
+            Dot(cmd, 1, pIn, _gridLaplace);
+
+            // V += alpha P, R -= alpha Ap, Z = 0 for the next cold cycle
+            cmd.SetComputeIntParam(cs, "_RzOld", rzOld);
+            cmd.SetComputeIntParam(cs, "_Iter", iter);
+            cmd.SetComputeTextureParam(cs, _kernelUpdateVR, "_pR", pIn);
+            cmd.SetComputeTextureParam(cs, _kernelUpdateVR, "_ApR", _gridLaplace);
+            cmd.SetComputeTextureParam(cs, _kernelUpdateVR, "_VW", _gridPressurePymaid[0]);
+            cmd.SetComputeTextureParam(cs, _kernelUpdateVR, "_RW", _gridResidual);
+            cmd.SetComputeTextureParam(cs, _kernelUpdateVR, "_ZW", _gridZ);
+            cmd.SetComputeBufferParam(cs, _kernelUpdateVR, "_counterR", _dotBuffer);
+            cmd.SetComputeBufferParam(cs, _kernelUpdateVR, "_diagW", _solverDiag);
+            cmd.DispatchCompute(cs, _kernelUpdateVR, groups.x, groups.y, groups.z);
+
+            if (iter == pcgIterations - 1) break;
+
+            // Z = M^-1 R, rz_new = r . z, P = Z + beta P
+            MultigridVCycle(cmd);
+            Dot(cmd, rzNew, _gridResidual, _gridZ);
+
+            cmd.SetComputeIntParam(cs, "_RzOld", rzOld);
+            cmd.SetComputeIntParam(cs, "_RzNew", rzNew);
+            cmd.SetComputeIntParam(cs, "_Iter", iter);
+            cmd.SetComputeTextureParam(cs, _kernelUpdateP, "_pR", pIn);
+            cmd.SetComputeTextureParam(cs, _kernelUpdateP, "_pW", pOut);
+            cmd.SetComputeTextureParam(cs, _kernelUpdateP, "_zR", _gridZ);
+            cmd.SetComputeBufferParam(cs, _kernelUpdateP, "_counterR", _dotBuffer);
+            cmd.SetComputeBufferParam(cs, _kernelUpdateP, "_diagW", _solverDiag);
+            cmd.DispatchCompute(cs, _kernelUpdateP, groups.x, groups.y, groups.z);
+
+            var swap = pIn;
+            pIn = pOut;
+            pOut = swap;
+            rzOld = rzNew;
+        }
+    }
+
+    // Two dispatches: stage 1 writes one float per 8^3 block, stage 2 sums
+    // them and *stores* the total into slot `slot` of _dotBuffer, so the slot
+    // needs no pre-clearing.
+    private void Dot(CommandBuffer cmd, int slot, RenderTexture lhs, RenderTexture rhs)
+    {
+        var cs = solverCs;
+        int3 groups = GridSize / 8;
+
+        cmd.SetComputeTextureParam(cs, _kernelDot, "_lhs", lhs);
+        cmd.SetComputeTextureParam(cs, _kernelDot, "_rhs", rhs);
+        cmd.SetComputeBufferParam(cs, _kernelDot, "_dotPartialsW", _dotPartials);
+        cmd.DispatchCompute(cs, _kernelDot, groups.x, groups.y, groups.z);
+
+        DotFinal(cmd, slot);
+    }
+
+    // Stage 2 only — for dots whose partials the previous dispatch already
+    // wrote (Laplace fuses p.Ap into its own pass).
+    private void DotFinal(CommandBuffer cmd, int slot)
+    {
+        var cs = solverCs;
+        cmd.SetComputeIntParam(cs, "_Index", slot);
+        cmd.SetComputeBufferParam(cs, _kernelDotFinal, "_dotPartialsR", _dotPartials);
+        cmd.SetComputeBufferParam(cs, _kernelDotFinal, "_counterW", _dotBuffer);
+        cmd.DispatchCompute(cs, _kernelDotFinal, 1, 1, 1);
+    }
+
+    private void MultigridVCycle(CommandBuffer cmd)
+    {
+        var cs = solverCs;
+
         int top = MGLevel - 1;
         for (int i = 0; i < top; i++)
         {
             int3 res = GridSize >> i;
             cmd.SetComputeVectorParam(cs, "_size", new Vector3(res.x, res.y, res.z));
             PreSmooth(cmd, 3, i);
-            
-            cmd.SetComputeTextureParam(cs, 2, "_af", _gridCoefficientPymaid[i]);
-            cmd.SetComputeTextureParam(cs, 2, "_ac", _gridCoefficientPymaid[i + 1]);
-            cmd.SetComputeTextureParam(cs, 2, "_rf", _gridDivergencePymaid[i]);
-            cmd.SetComputeTextureParam(cs, 2, "_rc", _gridDivergencePymaid[i + 1]);
-            cmd.SetComputeTextureParam(cs, 2, "_efR", _gridPressurePymaid[i]);
-            cmd.SetComputeTextureParam(cs, 2, "_ecW", _gridPressurePymaid[i + 1]);
-            cmd.DispatchCompute(cs, 2,
+
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_af", _gridCoefficientPymaid[i]);
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_ac", _gridCoefficientPymaid[i + 1]);
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_rf", MgRhs(i));
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_rc", _gridDivergencePymaid[i + 1]);
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_efR", MgPressure(i));
+            cmd.SetComputeTextureParam(cs, _kernelRestrict, "_ecW", _gridPressurePymaid[i + 1]);
+            cmd.DispatchCompute(cs, _kernelRestrict,
                 res.x / 16, res.y / 16, res.z / 16);
         }
 
-        cmd.SetComputeBufferParam(cs, 4, "_counterW", _dotBuffer);
-        cmd.SetComputeTextureParam(cs, 4, "_x", _gridPressurePymaid[top]);
-        cmd.SetComputeTextureParam(cs, 4, "_b", _gridDivergencePymaid[top]);
-        cmd.SetComputeTextureParam(cs, 4, "_coefficients", _gridCoefficientPymaid[top]);
-        cmd.DispatchCompute(cs, 4, 1, 1, 1);
+        cmd.SetComputeTextureParam(cs, _kernelSymmetricSmooth, "_x", _gridPressurePymaid[top]);
+        cmd.SetComputeTextureParam(cs, _kernelSymmetricSmooth, "_b", _gridDivergencePymaid[top]);
+        cmd.SetComputeTextureParam(cs, _kernelSymmetricSmooth, "_coefficients", _gridCoefficientPymaid[top]);
+        cmd.DispatchCompute(cs, _kernelSymmetricSmooth, 1, 1, 1);
 
         for (int i = top - 1; i >= 0; i--)
         {
             int3 res = GridSize >> i;
             cmd.SetComputeVectorParam(cs, "_size", new Vector3(res.x, res.y, res.z));
-            cmd.SetComputeTextureParam(cs, 3, "_af", _gridCoefficientPymaid[i]);
-            cmd.SetComputeTextureParam(cs, 3, "_efW", _gridPressurePymaid[i]);
-            cmd.SetComputeTextureParam(cs, 3, "_ecR", _gridPressurePymaid[i + 1]);
-            cmd.DispatchCompute(cs, 3,
+            cmd.SetComputeTextureParam(cs, _kernelProlongate, "_af", _gridCoefficientPymaid[i]);
+            cmd.SetComputeTextureParam(cs, _kernelProlongate, "_efW", MgPressure(i));
+            cmd.SetComputeTextureParam(cs, _kernelProlongate, "_ecR", _gridPressurePymaid[i + 1]);
+            cmd.DispatchCompute(cs, _kernelProlongate,
                 res.x / 8, res.y / 8, res.z / 8);
             PostSmooth(cmd, 3, i);
         }
-        
-        // copy Z to P
-        cmd.CopyTexture(_gridPressurePymaid[0], _gridP);
-        
-        // dot R Z
-        cmd.SetComputeIntParam(cs, "_Index", 0);
-        cmd.SetComputeTextureParam(cs, 5, "_lhs", _gridPressurePymaid[0]);
-        cmd.SetComputeTextureParam(cs, 5, "_rhs", _gridDivergencePymaid[0]);
-        cmd.SetComputeBufferParam(cs, 5, "_counterW", _dotBuffer);
-        cmd.DispatchCompute(cs, 5,
-            GridSize.x / 8, GridSize.y / 8, GridSize.z / 8);
-        
-        // Laplace
-        cmd.SetComputeTextureParam(cs, 6, "_p", _gridP);
-        cmd.SetComputeTextureParam(cs, 6, "_coefficients", _gridCoefficientPymaid[0]);
-        cmd.SetComputeTextureParam(cs, 6, "_Ap", _gridLaplace);
-        cmd.DispatchCompute(cs, 6,
-            GridSize.x / 8, GridSize.y / 8, GridSize.z / 8);
-        
-        // dot p Ap
-        cmd.SetComputeIntParam(cs, "_Index", 1);
-        cmd.SetComputeTextureParam(cs, 5, "_lhs", _gridPressurePymaid[0]);
-        cmd.SetComputeTextureParam(cs, 5, "_rhs", _gridLaplace);
-        cmd.SetComputeBufferParam(cs, 5, "_counterW", _dotBuffer);
-        cmd.DispatchCompute(cs, 5,
-            GridSize.x / 8, GridSize.y / 8, GridSize.z / 8);
-        
-        // Update V
-        cmd.SetComputeTextureParam(cs, 7, "_x", _gridPressurePymaid[top]);
-        cmd.SetComputeTextureParam(cs, 7, "_p", _gridP);
-        cmd.SetComputeBufferParam(cs, 7, "_counterR", _dotBuffer);
-        cmd.DispatchCompute(cs, 7,
-            GridSize.x / 8, GridSize.y / 8, GridSize.z / 8);
     }
 
     private void PreSmooth(CommandBuffer cmd, int iter, int level)
     {
         int3 res = GridSize >> level;
         var cs = solverCs;
-        cmd.SetComputeTextureParam(cs, 0, "_x", _gridPressurePymaid[level]);
-        cmd.SetComputeTextureParam(cs, 0, "_b", _gridDivergencePymaid[level]);
-        cmd.SetComputeTextureParam(cs, 0, "_coefficients", _gridCoefficientPymaid[level]);
-        cmd.SetComputeTextureParam(cs, 1, "_x", _gridPressurePymaid[level]);
-        cmd.SetComputeTextureParam(cs, 1, "_b", _gridDivergencePymaid[level]);
-        cmd.SetComputeTextureParam(cs, 1, "_coefficients", _gridCoefficientPymaid[level]);
-        
+        cmd.SetComputeTextureParam(cs, _kernelSmoothRed, "_x", MgPressure(level));
+        cmd.SetComputeTextureParam(cs, _kernelSmoothRed, "_b", MgRhs(level));
+        cmd.SetComputeTextureParam(cs, _kernelSmoothRed, "_coefficients", _gridCoefficientPymaid[level]);
+        cmd.SetComputeTextureParam(cs, _kernelSmoothBlack, "_x", MgPressure(level));
+        cmd.SetComputeTextureParam(cs, _kernelSmoothBlack, "_b", MgRhs(level));
+        cmd.SetComputeTextureParam(cs, _kernelSmoothBlack, "_coefficients", _gridCoefficientPymaid[level]);
+
         for (int i = 0; i < iter; i++)
         {
-            cmd.DispatchCompute(cs, 0,
+            cmd.DispatchCompute(cs, _kernelSmoothRed,
                 res.x / 8, res.y / 8, res.z / 8);
-            cmd.DispatchCompute(cs, 1,
+            cmd.DispatchCompute(cs, _kernelSmoothBlack,
                 res.x / 8, res.y / 8, res.z / 8);
         }
     }
-    
+
     private void PostSmooth(CommandBuffer cmd, int iter, int level)
     {
         int3 res = GridSize >> level;
         var cs = solverCs;
-        cmd.SetComputeTextureParam(cs, 0, "_x", _gridPressurePymaid[level]);
-        cmd.SetComputeTextureParam(cs, 0, "_b", _gridDivergencePymaid[level]);
-        cmd.SetComputeTextureParam(cs, 0, "_coefficients", _gridCoefficientPymaid[level]);
-        cmd.SetComputeTextureParam(cs, 1, "_x", _gridPressurePymaid[level]);
-        cmd.SetComputeTextureParam(cs, 1, "_b", _gridDivergencePymaid[level]);
-        cmd.SetComputeTextureParam(cs, 1, "_coefficients", _gridCoefficientPymaid[level]);
-        
+        cmd.SetComputeTextureParam(cs, _kernelSmoothRed, "_x", MgPressure(level));
+        cmd.SetComputeTextureParam(cs, _kernelSmoothRed, "_b", MgRhs(level));
+        cmd.SetComputeTextureParam(cs, _kernelSmoothRed, "_coefficients", _gridCoefficientPymaid[level]);
+        cmd.SetComputeTextureParam(cs, _kernelSmoothBlack, "_x", MgPressure(level));
+        cmd.SetComputeTextureParam(cs, _kernelSmoothBlack, "_b", MgRhs(level));
+        cmd.SetComputeTextureParam(cs, _kernelSmoothBlack, "_coefficients", _gridCoefficientPymaid[level]);
+
         for (int i = 0; i < iter; i++)
         {
-            cmd.DispatchCompute(cs, 1,
+            cmd.DispatchCompute(cs, _kernelSmoothBlack,
                 res.x / 8, res.y / 8, res.z / 8);
-            cmd.DispatchCompute(cs, 0,
+            cmd.DispatchCompute(cs, _kernelSmoothRed,
                 res.x / 8, res.y / 8, res.z / 8);
         }
     }
@@ -867,7 +1025,10 @@ public class GPU_FLIP : MonoBehaviour
         _gridTypes.Dispose();
         _gridLaplace.Dispose();
         _gridP.Dispose();
-        
+        _gridZ.Dispose();
+        _gridResidual.Dispose();
+        _gridPAux.Dispose();
+
         foreach (var buffer in _gridDivergencePymaid)
             buffer.Dispose();
         
@@ -879,7 +1040,9 @@ public class GPU_FLIP : MonoBehaviour
         
         _gridWeightsTemp.Dispose();
         _dotBuffer.Dispose();
-        
+        _dotPartials.Dispose();
+        _solverDiag.Dispose();
+
         globalHist.Dispose();
         passHist.Dispose();
         

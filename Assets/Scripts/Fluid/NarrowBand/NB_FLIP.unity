@@ -138,7 +138,7 @@ GameObject:
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
-  m_IsActive: 1
+  m_IsActive: 0
 --- !u!114 &480652243
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -170,6 +170,8 @@ MonoBehaviour:
   drawType: 0
   meshMat: {fileID: 2100000, guid: b10ed8ca361f71d4db26639892ce1e22, type: 2}
   digitMat: {fileID: 2100000, guid: a26dfe4acedb8504a9e77fee932f8775, type: 2}
+  pcgIterations: 4
+  debugSolverDots: 0
 --- !u!4 &480652244
 Transform:
   m_ObjectHideFlags: 0
@@ -201,7 +203,7 @@ GameObject:
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
-  m_IsActive: 0
+  m_IsActive: 1
 --- !u!114 &561548875
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -229,6 +231,9 @@ MonoBehaviour:
   mouseForce: 1
   mouseForceRange: 2
   threshold: 0.5
+  pcgIterations: 1
+  debugSolverDots: 0
+  permuteScatterCells: 0
   drawType: 0
   meshMat: {fileID: 2100000, guid: b10ed8ca361f71d4db26639892ce1e22, type: 2}
   digitMat: {fileID: 2100000, guid: a26dfe4acedb8504a9e77fee932f8775, type: 2}

@@ -3,10 +3,13 @@
 #include "NBFlipUtils.hlsl"
 
 #pragma kernel G2P
-#pragma kernel Advection
+#pragma kernel AdvectionBlock
 #pragma kernel GridAdvection
 
 RWStructuredBuffer<Particle> _Particles;
+
+// per-block particle ranges built by SplatParticleToGrid's BlockRange pass
+StructuredBuffer<uint2> _BlockParticleRangeR;
 
 Texture3D<uint> _GridTypesR;
 
@@ -51,48 +54,118 @@ inline void ClampPosition(inout float3 position, float3 grid_min, float3 grid_ma
     position = clamp(position, (grid_min + POSITION_EPSILON) * _CellSize, (grid_max - POSITION_EPSILON) * _CellSize);
 }
 
-#define USE_RK3
+// ============================================================
+// Block-structured advection, same block range as P2G. One thread group
+// per 8x8x8 block stages the velocity of its sampling neighbourhood in
+// groupshared, then every particle's RK3 taps read shared memory instead
+// of the 3D texture.
+//
+// Tile = 12^3 covering block-2 .. block+9: the RK3 intermediate positions
+// move <= 1 cell under CFL, and each bilinear tap needs a +/-1 stencil, so
+// taps stay in [-2, +9] relative to the block. A tap outside the tile
+// (CFL violation, or the grid clamp near the domain edge) falls back to
+// the global texture.
+// ============================================================
+#define ADV_TILE 12
+#define ADV_HALO 2
+#define ADV_CELLS (ADV_TILE * ADV_TILE * ADV_TILE)
 
-[numthreads(GROUP_THREADS_X, 1, 1)]
-void Advection (uint3 id : SV_DispatchThreadID)
+groupshared float4 g_advVel[ADV_CELLS];
+
+inline int AdvLocalIdx(int3 c)
 {
-    uint numParticles = _CounterR[0];
-    const uint p_id = id.x;
-    if (p_id >= numParticles) return;
+    return c.x + c.y * ADV_TILE + c.z * ADV_TILE * ADV_TILE;
+}
 
+inline float4 LoadAdvCell(int3 c)
+{
+    if (all(c >= 0) && all(c < _GridSize))
+        return _VelocityR[c];
+    return float4(0, 0, 0, 0);
+}
+
+inline float SampleAxisTile(float3 pos, int axis, int3 coordMin)
+{
+    float3 offset = 0;
+    offset[axis] = 0.5f;
+    const float3 uvw = pos * _InvCellSize + offset;
+    const int3 lo = clamp((int3)floor(uvw - 0.5f), 0, _GridSize - 2);
+    const float3 f = saturate(uvw - 0.5f - (float3)lo);
+
+    float sum = 0;
+    [unroll]
+    for (int dz = 0; dz < 2; ++dz)
+    [unroll]
+    for (int dy = 0; dy < 2; ++dy)
+    [unroll]
+    for (int dx = 0; dx < 2; ++dx)
+    {
+        const int3 c = lo + int3(dx, dy, dz);
+        const int3 l = c - coordMin;
+        float4 v;
+        if (all(l >= 0) && all(l < ADV_TILE))
+            v = g_advVel[AdvLocalIdx(l)];
+        else
+            v = LoadAdvCell(c);
+
+        const float w = (dx ? f.x : 1 - f.x) * (dy ? f.y : 1 - f.y) * (dz ? f.z : 1 - f.z);
+        sum += w * v[axis];
+    }
+    return sum;
+}
+
+inline float3 SampleGridTile(float3 pos, int3 coordMin)
+{
+    return float3(SampleAxisTile(pos, 0, coordMin),
+                  SampleAxisTile(pos, 1, coordMin),
+                  SampleAxisTile(pos, 2, coordMin));
+}
+
+inline void AdvectParticleFromTile(uint p_id, int3 coordMin)
+{
     Particle p = _Particles[p_id];
 
     float3 pos = DecodePosition(p.packedPosition);
     float3 vel = DecodeVelocity(p.packedVelocity);
-    // https://en.wikipedia.org/wiki/List_of_Runge-Kutta_methods
-    
-    #if defined(USE_RK3)
-    // advect using RK3 (Ralston's third-order method)
-    const float3 k1 = SampleGrid(pos, _VelocityR);
-    const float3 k2 = SampleGrid(pos + 0.5f * _DeltaTime * k1, _VelocityR);
-    const float3 k3 = SampleGrid(pos + 0.75f * _DeltaTime * k2, _VelocityR);
-    const float3 velocity = 2.0f / 9.0f * k1 + 1.0f / 3.0f * k2 + 4.0f / 9.0f * k3;
-    #elif defined(USE_RK2)
-    // advect using RK2 (Explicit midpoint method)
-    const float3 k1 = SampleGrid(pos, _VelocityR);
-    const float3 k2 = SampleGrid(pos + 0.5f * _DeltaTime * k1, _VelocityR);
-    const float3 velocity = k2;
-    #else
-    // advect using RK1 (Forward Euler)
-    const float3 k1 = SampleGrid(pos, _VelocityR);
-    const float3 velocity = 1.0f * k1;
-    #endif
 
+    // RK3 (Ralston), identical to the old per-particle Advection kernel
+    const float3 k1 = SampleGridTile(pos, coordMin);
+    const float3 k2 = SampleGridTile(pos + 0.5f * _DeltaTime * k1, coordMin);
+    const float3 k3 = SampleGridTile(pos + 0.75f * _DeltaTime * k2, coordMin);
+    const float3 velocity = 2.0f / 9.0f * k1 + 1.0f / 3.0f * k2 + 4.0f / 9.0f * k3;
     pos += velocity * _DeltaTime;
-    
-    vel = pos <= 0.1f * _CellSize ? 0 : vel; 
+
+    vel = pos <= 0.1f * _CellSize ? 0 : vel;
     vel = pos >= (_GridSize - 0.1f) * _CellSize ? 0 : vel;
 
     p.packedVelocity = EncodeVelocity(vel);
     ClampPosition(pos, 0, _GridSize);
-
     p.packedPosition = EncodePosition(pos);
     _Particles[p_id] = p;
+}
+
+[numthreads(GROUP_THREADS_X, 1, 1)]
+void AdvectionBlock(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    const int3 coord0 = (int3)gid * 8;
+    const int3 coordMin = coord0 - ADV_HALO;
+    const uint2 range = _BlockParticleRangeR[Coord2Idx(gid)];
+    if (range.x >= range.y) return;   // uniform across the group
+
+    for (int i = gi; i < ADV_CELLS; i += GROUP_THREADS_X)
+    {
+        const int3 l = int3(i % ADV_TILE, (i / ADV_TILE) % ADV_TILE, i / (ADV_TILE * ADV_TILE));
+        g_advVel[i] = LoadAdvCell(coordMin + l);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint num_groups = (range.y - range.x + GROUP_THREADS_X - 1) / GROUP_THREADS_X;
+    for (uint i = 0; i < num_groups; i++)
+    {
+        const uint pid = range.x + GROUP_THREADS_X * i + gi;
+        if (pid < range.y)
+            AdvectParticleFromTile(pid, coordMin);
+    }
 }
 
 inline float ReadGridFaceBilinear(float3 pos, int axis, Texture3D<float4> gridData)

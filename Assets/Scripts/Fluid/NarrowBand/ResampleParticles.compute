@@ -265,53 +265,80 @@ void ResampleParticles (uint3 id : SV_DispatchThreadID)
     if (toAdd == 0) return;
     
     int existCount = range.y - range.x - toAdd;
-    Particle posArr[8];
+
+    // Decode the existing positions once. Constant indices + runtime guards
+    // keep this in registers; the old code re-decoded Morton codes inside the
+    // 8-candidate x existCount loop (up to 64 per spawned particle) and kept
+    // the Particle array in local memory.
+    float3 existPos[8];
     [unroll]
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 8; ++i)
     {
         if (i < existCount)
         {
-            int p = _ParticlesIDR[range.x + i];
-            posArr[i] = _ParticlesR[p];
+            const int p = _ParticlesIDR[range.x + i];
+            existPos[i] = DecodePosition(_ParticlesR[p].packedPosition);
         }
         else
         {
-            posArr[i] = (Particle)0;
+            existPos[i] = 0.0f;
         }
     }
-    
-    int3 coord = id;
-    float3 origin = ((float3)coord + 0.25f) * _CellSize;
-    for (int idx = 0; idx < toAdd; idx++)
-    {
-        float maxDst = 0;
-        float3 selectedPos = origin;
-        [unroll]
-        for (int i = 0; i < 8; i++)
-        { 
-            float3 tryPos = origin + float3(i & 1, i >> 1 & 1, i >> 2 & 1) * (_CellSize * 0.5f);
-            float minDst = 1000;
-            for (int j = 0; j < existCount; j++)
-            {
-                float3 vec = DecodePosition(posArr[j].packedPosition) - tryPos;
-                float len = dot(vec, vec);
-                minDst = min(minDst, len);
-            }
 
-            if (minDst > maxDst)
+    const int3 coord = id;
+    const float3 origin = ((float3)coord + 0.25f) * _CellSize;
+
+    // 8 sub-cell candidate positions and their distance to the nearest
+    // existing particle. The distances are maintained incrementally as new
+    // particles are appended, instead of rebuilding the whole table per spawn.
+    float3 cand[8];
+    float minDst[8];
+    [unroll]
+    for (int i = 0; i < 8; ++i)
+    {
+        cand[i] = origin + float3(i & 1, (i >> 1) & 1, (i >> 2) & 1) * (_CellSize * 0.5f);
+        float md = 1000.0f;
+        [unroll]
+        for (int j = 0; j < 8; ++j)
+        {
+            if (j < existCount)
             {
-                maxDst = minDst;
-                selectedPos = tryPos;
+                const float3 d = existPos[j] - cand[i];
+                md = min(md, dot(d, d));
             }
         }
+        minDst[i] = md;
+    }
+
+    int p = range.x + existCount;
+    for (int s = 0; s < toAdd; ++s)
+    {
+        float maxDst = 0.0f;
+        float3 selectedPos = origin;
+        [unroll]
+        for (int i = 0; i < 8; ++i)
+        {
+            if (minDst[i] > maxDst)
+            {
+                maxDst = minDst[i];
+                selectedPos = cand[i];
+            }
+        }
+
         float3 v = SampleGrid(selectedPos, _VelocityR);
-        int p = range.x + existCount;
         Particle pa;
         pa.packedPosition = EncodePosition(selectedPos);
         pa.packedVelocity = EncodeVelocity(v);
         _ParticlesW[p] = pa;
-        posArr[existCount] = pa;
-        existCount++;
+        ++p;
+
+        // The new particle joins the set for the next spawn.
+        [unroll]
+        for (int i = 0; i < 8; ++i)
+        {
+            const float3 d = selectedPos - cand[i];
+            minDst[i] = min(minDst[i], dot(d, d));
+        }
     }
 }
 

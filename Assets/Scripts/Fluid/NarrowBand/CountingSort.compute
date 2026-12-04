@@ -81,12 +81,18 @@ inline void CountAndRank(uint key, uint numParticles, out uint rank)
 void Counting(uint3 id : SV_DispatchThreadID)
 {
     uint numParticles = _CounterR[0];
-    uint baseIndex = id.x * KEYS_PER_THREAD;
+
+    // Warp-coalesced work distribution. The old "id.x * KEYS_PER_THREAD + i"
+    // made adjacent lanes touch particles KEYS_PER_THREAD apart, so every
+    // load/store was scattered across cache lines; here each iteration has a
+    // warp covering contiguous particles.
+    const uint tid = id.x & (GROUP_THREADS_X - 1u);
+    const uint blockBase = (id.x - tid) * KEYS_PER_THREAD;
 
     [unroll]
     for (uint i = 0; i < KEYS_PER_THREAD; ++i)
     {
-        uint index = baseIndex + i;
+        uint index = blockBase + i * GROUP_THREADS_X + tid;
         if (index >= numParticles) break;
 
         uint key = Coord2Idx(PositionCoord(_ParticlesR[index].packedPosition));
@@ -196,12 +202,16 @@ void ScanRange(uint id : SV_GroupIndex)
 void Rearrange(uint3 id : SV_DispatchThreadID)
 {
     uint numParticles = _CounterR[0];
-    uint baseIndex = id.x * KEYS_PER_THREAD;
+
+    // same coalesced distribution as Counting (the destination write stays
+    // scattered by nature of the sort; the source reads are now contiguous)
+    const uint tid = id.x & (GROUP_THREADS_X - 1u);
+    const uint blockBase = (id.x - tid) * KEYS_PER_THREAD;
 
     [unroll]
     for (uint i = 0; i < KEYS_PER_THREAD; ++i)
     {
-        uint index = baseIndex + i;
+        uint index = blockBase + i * GROUP_THREADS_X + tid;
         if (index >= numParticles) break;
 
         uint key = _ParticlesHashR[index];
