@@ -1,4 +1,5 @@
 using Abecombe.GPUUtil;
+using System.IO;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -163,6 +164,33 @@ public class PhaseFieldFLIP : MonoBehaviour
     // Logs the CG scalars once per frame (async readback of _dotBuffer):
     // slot 0/2 are r.z, slot 1 is p.Ap. |r.z| should shrink every iteration.
     public bool debugSolverDots;
+
+    // Crash capture: after each frame's pressure iterations the true residual
+    // ||b - A p||_2 is read back (slot 3 of _dotBuffer). If it exceeds the
+    // threshold, the simulation is paused and every coefficient level plus
+    // the level-0 RHS/solution is written to <project>/CrashDumps/<stamp>/,
+    // so the failing solve can be replayed offline without re-simulating.
+    public bool captureCrash = true;
+    public float crashResidualThreshold = 1e2f;
+    private float _lastResidual;
+    private bool _crashDumped;
+    // [0] = ||b - A p||^2, [1] = ||b||^2
+    private readonly float[] _residualReadback = new float[2];
+
+    // Adaptive solve budget: the previous frame's final residual and ||b|| are
+    // read back with the crash-capture slot, and decide how many CG iterations
+    // this frame gets. A rest-state frame is already at solver noise with a
+    // handful of iterations, so it shrinks to minPcgIterations; a frame that
+    // did not converge goes straight back to the full PcgIterations.
+    public bool adaptiveSolve = true;
+    [Min(1)] public int minPcgIterations = 4;
+    [Tooltip("Absolute true residual below which a frame counts as converged.")]
+    public float earlyStopResidual = 0.1f;
+    [Tooltip("Relative residual |r|/|b| below which a frame counts as converged.")]
+    public float convergedRelativeResidual = 1e-2f;
+    private int _nextPcgIterations;
+    private int _lastIterations;
+    private float _lastRelativeResidual;
     
     // Band budget: particles live ONLY around the water-air interface —
     // solid interfaces carry no band. After the dam breaks the pool
@@ -170,7 +198,8 @@ public class PhaseFieldFLIP : MonoBehaviour
     // splashes grow it transiently; 128 layers is comfortable headroom.
     private const int ParticlesBufferSize = 256 * 128 * 200;
     private const float InitScale = 0.7f;
-    private static readonly int3 GridSize = new int3(256, 128, 128);
+    // Reduced for the crash-capture reproduction loop (was 256x128x128).
+    private static readonly int3 GridSize = new int3(128, 128, 128);
     private const float GridSpacing = 0.2f;
     private int NumGrids => GridSize.x * GridSize.y * GridSize.z;
 
@@ -310,8 +339,9 @@ public class PhaseFieldFLIP : MonoBehaviour
         }
         
         _gridWeightsTemp.Init(NumGrids * 7);
-        // 0/2: rz ping-pong, 1: pAp — floats (see MGPCG.compute)
-        _dotBuffer = new ComputeBuffer(4, sizeof(float));
+        // 0/2: rz ping-pong, 1: pAp, 3: residual sum for mean projection,
+        // 4: ||b||^2 — floats (see MGPCG.compute)
+        _dotBuffer = new ComputeBuffer(8, sizeof(float));
         // per-iteration (rz, pAp, alpha, beta) records for debugSolverDots
         _solverDiag = new ComputeBuffer(4 * MaxPcgIterations, sizeof(float));
         // one partial per Dot dispatch group, reduced by DotFinal
@@ -448,6 +478,9 @@ public class PhaseFieldFLIP : MonoBehaviour
         
         digitMat.SetBuffer("_Counter", _counterBuffer);
         
+        _nextPcgIterations = PcgIterations;
+        _lastIterations = PcgIterations;
+
         Debug.Log($"Initializing GPU flip with particles: {ParticlesBufferSize}, GridSize: {GridSize}, numCells: {NumGrids}, bufferSize: {_vertBufferSize}");
         Debug.Log($"Initializing GPU flip with particlesT: {_pGroupThreadsX}, GridSizeT: {_gGroupThreads}");
     }
@@ -494,8 +527,14 @@ public class PhaseFieldFLIP : MonoBehaviour
 
     private void OnGUI()
     {
-        GUI.Label(new Rect(10, 10, 300, 20), 
+        GUI.Label(new Rect(10, 10, 300, 20),
             $"Particles: {_particlesCount[0]} / {ParticlesBufferSize}", _labelStyle);
+        if (captureCrash)
+            GUI.Label(new Rect(10, 32, 520, 20),
+                $"Pressure residual: {_lastResidual:E3} (|r|/|b| {_lastRelativeResidual:E2})  " +
+                $"iters={_lastIterations}{(adaptiveSolve ? "/" + PcgIterations : "")}  " +
+                $"(stop at {crashResidualThreshold:E1})",
+                _labelStyle);
     }
 
     private void Simulation()
@@ -543,6 +582,9 @@ public class PhaseFieldFLIP : MonoBehaviour
         cmd.Clear();
         CommandBufferPool.Release(cmd);
 
+        if (!_pause && (captureCrash || adaptiveSolve))
+            ReadSolverStats();
+
         if (debugSolverDots)
             AsyncGPUReadback.Request(_solverDiag, request =>
             {
@@ -552,7 +594,7 @@ public class PhaseFieldFLIP : MonoBehaviour
                 // iteration), pAp is p.Ap (must stay negative for this
                 // negative-definite operator), beta = rz'/rz (must stay < 1).
                 var sb = new System.Text.StringBuilder("PCG");
-                for (int i = 0; i < PcgIterations; i++)
+                for (int i = 0; i < _lastIterations; i++)
                 {
                     int b = i * 4;
                     sb.Append($"\n  it{i}: rz={d[b]:E3} pAp={d[b + 1]:E3} " +
@@ -562,6 +604,101 @@ public class PhaseFieldFLIP : MonoBehaviour
             });
         // if (Time.frameCount == 10)
         // UnityEditorInternal.RenderDoc.EndCaptureRenderDoc(EditorWindow.focusedWindow);
+    }
+
+    // Fires once per frame after the pressure iterations and reads back
+    // ||b - A p||^2 (slot 3) and ||b||^2 (slot 4). The ratio drives the
+    // adaptive iteration budget; an absolute blow-up pauses the sim and dumps
+    // the linear system for offline replay.
+    private void ReadSolverStats()
+    {
+        // Blocking read of two floats: at the reduced test size the stall is
+        // small, and it guarantees the numbers match the frame that just ran.
+        _dotBuffer.GetData(_residualReadback, 0, 3, 2);
+        float r2 = Mathf.Max(0f, _residualReadback[0]);
+        float b2 = Mathf.Max(0f, _residualReadback[1]);
+        _lastResidual = Mathf.Sqrt(r2);
+        _lastRelativeResidual = b2 > 1e-12f ? _lastResidual / Mathf.Sqrt(b2) : 0f;
+
+        if (adaptiveSolve)
+        {
+            bool converged = b2 <= 1e-12f
+                || _lastResidual <= earlyStopResidual
+                || _lastRelativeResidual <= convergedRelativeResidual;
+            _nextPcgIterations = converged
+                ? Mathf.Max(minPcgIterations, _nextPcgIterations / 2)
+                : PcgIterations;
+        }
+
+        if (!captureCrash || _crashDumped) return;
+        if (_lastResidual <= crashResidualThreshold) return;
+
+        _crashDumped = true;
+        _pause = true;
+
+        string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+        string dumpDir = Path.Combine(projectRoot, "CrashDumps",
+            $"{System.DateTime.Now:yyyyMMdd_HHmmss}_f{Time.frameCount}");
+        Directory.CreateDirectory(dumpDir);
+
+        for (int level = 0; level < MGLevel; level++)
+        {
+            int3 n = GridSize >> level;
+            DumpTexture(_gridCoefficientPymaid[level].Data,
+                Path.Combine(dumpDir, $"coeff_L{level}_{n.x}x{n.y}x{n.z}_half4.bin"));
+        }
+        int3 m = GridSize;
+        DumpTexture(_gridDivergencePymaid[0].Data,
+            Path.Combine(dumpDir, $"divergence_L0_{m.x}x{m.y}x{m.z}_float.bin"));
+        DumpTexture(_gridPressurePymaid[0].Data,
+            Path.Combine(dumpDir, $"pressure_L0_{m.x}x{m.y}x{m.z}_float.bin"));
+
+        File.WriteAllLines(Path.Combine(dumpDir, "manifest.txt"), new[]
+        {
+            $"frame {Time.frameCount}",
+            $"grid {GridSize.x} {GridSize.y} {GridSize.z}",
+            $"spacing {GridSpacing}",
+            $"levels {MGLevel}",
+            $"pcgIterations {PcgIterations}",
+            $"cycleMu {cycleMu}",
+            $"smootherOmega {smootherOmega}",
+            $"packedLevel0 {_usePackedLevel0}",
+            $"residualL2 {_lastResidual:R}",
+            $"relativeResidual {_lastRelativeResidual:R}",
+            $"iterations {_lastIterations}",
+            $"threshold {crashResidualThreshold:R}",
+            "layout: x fastest, then y, then z",
+            "coeff channels: (diagonal, -x, -y, -z) face coefficients, fp16",
+            "divergence/pressure: fp32",
+        });
+        Debug.Log($"[PF_FLIP] residual {_lastResidual:E3} > {crashResidualThreshold:E3}: " +
+                  $"paused and dumped the linear system to {dumpDir}");
+    }
+
+    private static void DumpTexture(Texture src, string path)
+    {
+        int w = src.width;
+        int h = src.height;
+        // The plain Request(Texture) overload only returns the first depth
+        // slice of a Texture3D (128*128*8 bytes for a 128^3 ARGBHalf), so
+        // fetch the volume slice by slice and concatenate.
+        int depth = src is RenderTexture rt ? Mathf.Max(1, rt.volumeDepth) : 1;
+        using (var stream = new FileStream(path, FileMode.Create, FileAccess.Write))
+        {
+            for (int z = 0; z < depth; z++)
+            {
+                var request = AsyncGPUReadback.Request(src, 0, 0, w, 0, h, z, 1);
+                request.WaitForCompletion();
+                if (request.hasError)
+                {
+                    Debug.LogError($"[PF_FLIP] readback failed: {path} (slice {z})");
+                    return;
+                }
+                byte[] bytes = request.GetData<byte>().ToArray();
+                stream.Write(bytes, 0, bytes.Length);
+            }
+        }
+        Debug.Log($"[PF_FLIP] dumped {path} ({new FileInfo(path).Length} bytes)");
     }
 
     private void InitParticles()
@@ -979,6 +1116,12 @@ public class PhaseFieldFLIP : MonoBehaviour
     {
         var cs = solverCs;
 
+        // Adaptive budget: chosen from the previous frame's read-back residual.
+        int iterations = adaptiveSolve
+            ? Mathf.Clamp(_nextPcgIterations, 1, PcgIterations)
+            : PcgIterations;
+        _lastIterations = iterations;
+
         cmd.SetComputeFloatParam(cs, "_h", GridSpacing);
         cmd.SetComputeFloatParam(cs, "_h2", GridSpacing * GridSpacing);
         cmd.SetComputeFloatParam(cs, "_ih2", 1f / GridSpacing / GridSpacing);
@@ -1013,7 +1156,7 @@ public class PhaseFieldFLIP : MonoBehaviour
         var pOut = _gridPAux;
         int rzOld = 0;
 
-        for (int iter = 0; iter < PcgIterations; iter++)
+        for (int iter = 0; iter < iterations; iter++)
         {
             int rzNew = rzOld == 0 ? 2 : 0;
 
@@ -1037,7 +1180,7 @@ public class PhaseFieldFLIP : MonoBehaviour
             cmd.SetComputeBufferParam(cs, _kernelUpdateVR, "_diagW", _solverDiag);
             cmd.DispatchCompute(cs, _kernelUpdateVR, groups.x, groups.y, groups.z);
 
-            if (iter == PcgIterations - 1) break;
+            if (iter == iterations - 1) break;
 
             // Remove the nullspace component before the next V-cycle.
             ProjectResidualMean(cmd);
@@ -1061,6 +1204,23 @@ public class PhaseFieldFLIP : MonoBehaviour
             pOut = swap;
             rzOld = rzNew;
         }
+
+        // Neither the crash capture nor the adaptive budget needs anything
+        // else, so skip the whole epilogue when both are off.
+        if (!captureCrash && !adaptiveSolve) return;
+
+        // Recompute the TRUE residual b - A p after this frame's iterations
+        // (the CG-updated one drifts with roundoff) and put ||r||^2 into
+        // slot 3 for the readback.
+        cmd.SetComputeTextureParam(cs, _kernelResidual, "_pressure", _gridPressurePymaid[0]);
+        cmd.SetComputeTextureParam(cs, _kernelResidual, "_b", _gridDivergencePymaid[0]);
+        cmd.SetComputeTextureParam(cs, _kernelResidual, "_coefficients", _gridCoefficientPymaid[0]);
+        cmd.SetComputeTextureParam(cs, _kernelResidual, "_RW", _gridResidual);
+        cmd.SetComputeTextureParam(cs, _kernelResidual, "_ZW", _gridZ);
+        cmd.DispatchCompute(cs, _kernelResidual, groups.x, groups.y, groups.z);
+        Dot(cmd, 3, _gridResidual, _gridResidual);
+        // ||b||^2 for the relative early-stop criterion (slot 4).
+        Dot(cmd, 4, _gridDivergencePymaid[0], _gridDivergencePymaid[0]);
     }
 
     // Two dispatches: stage 1 writes one float per 8^3 block, stage 2 sums

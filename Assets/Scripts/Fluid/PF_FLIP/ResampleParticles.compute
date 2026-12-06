@@ -148,6 +148,12 @@ void SetGridType (uint3 id : SV_DispatchThreadID,
     const float kzp = (zp_type & SGT_TYPE_MASK) == SOLID ? 0.0 : FaceMobility(selfWater, SGT_WATER(zp_type));
     const float kzn = (zn_type & SGT_TYPE_MASK) == SOLID ? 0.0 : FaceMobility(selfWater, SGT_WATER(zn_type));
 
+    // Stored diagonal: informational only. The MGPCG kernels rebuild the
+    // operator diagonal from the six *stored* face coefficients, because the
+    // half store rounds toward zero and a stored diagonal can end up weaker
+    // than the face sum (which makes the operator indefinite along interface
+    // modes at 1000:1 contrast). Keeping .x populated also serves the
+    // active-cell tests.
     _GridCoefficientW[id] = gridType == FLUID
         ? float4(-(kxp + kxn + kyp + kyn + kzp + kzn), kxp, kyp, kzp)
         : 0;

@@ -8,6 +8,8 @@
 #pragma kernel PrepareForRendering
 #pragma kernel Blur
 #pragma kernel InitLevel
+#pragma kernel InitLevelX
+#pragma kernel InitParticlesSideBySide
 #pragma kernel ParticlesCounter
 
 RWStructuredBuffer<Particle> _ParticlesW;
@@ -16,6 +18,39 @@ RWStructuredBuffer<int> _ParticlesIDW;
 float _Scale;
 float3 _InitMin0;
 float3 _InitMin1;
+// Water/air split along y; 0 keeps the original half-space (GridSize.y / 2).
+// The adaptive-band test puts the interface at a level-0 block centre.
+int _SplitY;
+
+// Deterministic fixed test: x is normal to the interface, water is on the
+// left, and every cell in the three-layer band holds eight particles.
+int _ParticleLayers;
+RWStructuredBuffer<uint> _CounterW;
+
+[numthreads(GROUP_THREADS_X, 1, 1)]
+void InitParticlesSideBySide(uint3 id : SV_DispatchThreadID)
+{
+    uint sideCells = (uint)(_GridSize.y * _GridSize.z);
+    uint perLayer = sideCells * 8u;
+    uint count = (uint)(2 * _ParticleLayers) * perLayer;
+    if (id.x >= count) return;
+    bool air = id.x >= (uint)_ParticleLayers * perLayer;
+    uint sideId = id.x % ((uint)_ParticleLayers * perLayer);
+    uint layer = sideId / perLayer;
+    uint lane = sideId % perLayer;
+    uint y = lane / 8u % (uint)_GridSize.y;
+    uint z = lane / (8u * (uint)_GridSize.y);
+    uint sub = lane & 7u;
+    int x0 = _GridSize.x / 2 + (int)layer - (air ? 0 : _ParticleLayers);
+    float3 pos = float3(x0 + (sub & 1u ? 0.75f : 0.25f),
+                        y + (sub & 2u ? 0.75f : 0.25f),
+                        z + (sub & 4u ? 0.75f : 0.25f));
+    Particle p;
+    p.packedPosition = EncodePositionAndPhase(pos * _CellSize, air ? 0u : 1u);
+    p.packedVelocity = EncodeVelocity(0);
+    _ParticlesW[id.x] = p;
+    if (id.x == 0) _CounterW[0] = count;
+}
 
 [numthreads(GROUP_THREADS_X, 1, 1)]
 void InitParticles (uint3 id : SV_DispatchThreadID)
@@ -39,7 +74,6 @@ StructuredBuffer<Particle> _ParticlesR;
 RWStructuredBuffer<float4> _ParticlesRender;
 
 StructuredBuffer<uint> _CounterR;
-RWStructuredBuffer<uint> _CounterW;
 RWStructuredBuffer<uint> _Args;
 
 [numthreads(GROUP_THREADS_X, 1, 1)]
@@ -87,21 +121,25 @@ RWTexture3D<uint> _GridPhaseW;
 // End-only per-cell ranges: end[cell] is exclusive; begin is end[cell-1].
 RWStructuredBuffer<uint> _ParticlesRangeW;
 
-[numthreads(GROUP_THREADS_D3)]
-void InitLevel (uint3 id : SV_DispatchThreadID)
+// Water at the low end of the chosen axis. Only the interface is seeded.
+void InitSplitLevel(uint3 id, int coord, int mid)
 {
-    // Bottom half water, top half air (gravity-stable layout). ONLY the
-    // two interface layers are seeds (water 0 / air -1): solid interfaces
-    // never carry a band in the GPU version, so domain edges are plain
-    // deep cells (+/-100).
-    int3 coord = id;
-    const int mid = _GridSize.y / 2;
-    const bool water = coord.y < mid;
-    const bool boundary = coord.y == mid - 1 || coord.y == mid;
-    const int level = water ? (boundary ? 0 : 100) : (boundary ? -1 : -100);
-
-    _GridSDFW[id] = level;
+    const bool water = coord < mid;
+    const bool boundary = coord == mid - 1 || coord == mid;
+    _GridSDFW[id] = water ? (boundary ? 0 : 100) : (boundary ? -1 : -100);
     _GridPhaseW[id] = water ? GRIDPHASE_WATER_FLAG : 0;
+}
+
+[numthreads(GROUP_THREADS_D3)]
+void InitLevel(uint3 id : SV_DispatchThreadID)
+{
+    InitSplitLevel(id, id.y, _SplitY > 0 ? _SplitY : _GridSize.y / 2);
+}
+
+[numthreads(GROUP_THREADS_D3)]
+void InitLevelX(uint3 id : SV_DispatchThreadID)
+{
+    InitSplitLevel(id, id.x, _GridSize.x / 2);
 }
 
 globallycoherent RWStructuredBuffer<uint> _PartitionScanDescriptors; // init with 0

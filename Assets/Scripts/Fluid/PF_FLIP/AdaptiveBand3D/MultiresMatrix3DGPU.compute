@@ -1,0 +1,1013 @@
+#pragma use_dxc
+#pragma target 6.0
+#pragma kernel Smooth
+#pragma kernel Restrict
+#pragma kernel Prolongate
+#pragma kernel CoarseSolve
+#pragma kernel MatVec
+#pragma kernel Residual
+#pragma kernel DotPartial
+#pragma kernel CopyVec
+#pragma kernel ZeroVec
+#pragma kernel Axpy
+#pragma kernel BuildBaseCoef
+#pragma kernel RestrictCoef
+#pragma kernel BuildRhs
+#pragma kernel InitFaceFlux
+#pragma kernel BuildFaceFluxFromVelocity
+#pragma kernel BuildFaceFluxFromHistory
+#pragma kernel MeasureFaceFlux
+#pragma kernel ApplyPressureToFlux
+#pragma kernel ExportProjectedFineVelocity
+#pragma kernel RestrictMACToL1
+#pragma kernel RestrictMACToL2
+#pragma kernel AdvectGridFlux
+
+// ---------------------------------------------------------------------------
+// GPU port of the 3D MSBG block solver (MultiresMatrix3DTest). One thread
+// group per block; the block's cells are strided across 64 threads. The
+// operator uses the same halo semantics as the CPU test: a finer neighbour on
+// the positive side contributes the first fine cell's stored face to all four
+// couplings, the negative side uses the current cell's own face, and the
+// diagonal is the stored .x (already built from exactly those terms).
+//
+// The red-black colour uses GLOBAL fine coordinates so same-colour cells are
+// never face-adjacent across block borders (no race on the RW x buffer).
+// ---------------------------------------------------------------------------
+
+int _GridW;        // blocks per axis
+int _BaseWidth;    // level-0 block width
+int _Level;        // target level for Smooth
+int _Phase;        // red-black colour
+int _TopLevel;     // coarsest level
+int _N;            // level-0 cell count (vector kernels)
+float _Omega;
+float _Alpha;
+int _CoarseIters;   // coarse-level CG iterations (uniform loop bound)
+
+StructuredBuffer<int2> _Info;
+StructuredBuffer<int2> _InfoC;
+StructuredBuffer<float4> _Coef;
+RWStructuredBuffer<float> _X;
+RWStructuredBuffer<float> _B;
+RWStructuredBuffer<float> _XC;
+RWStructuredBuffer<float> _BC;
+RWStructuredBuffer<float> _Out;
+StructuredBuffer<float> _A;
+StructuredBuffer<float> _V;
+RWStructuredBuffer<float> _Partials;
+
+uint I3(uint x, uint y, uint z, uint w) { return x + w * (y + w * z); }
+uint Width(uint level) { return (uint)(_BaseWidth >> (int)level); }
+uint BlockIdx(uint bx, uint by, uint bz) { return bx + (uint)_GridW * (by + (uint)_GridW * bz); }
+float FaceC(float4 c, uint axis) { return axis == 0 ? c.y : (axis == 1 ? c.z : c.w); }
+bool InDomain(int bx, int by, int bz)
+{
+    return bx >= 0 && by >= 0 && bz >= 0 && bx < _GridW && by < _GridW && bz < _GridW;
+}
+
+int3 NeighborLocal(uint axis, uint dir, int nw, int c1, int c2)
+{
+    bool neg = (dir & 1) == 0;
+    int f = neg ? nw - 1 : 0;
+    if (axis == 0) return int3(f, c1, c2);
+    if (axis == 1) return int3(c1, f, c2);
+    return int3(c1, c2, f);
+}
+
+// dir: 0=-x 1=+x 2=-y 3=+y 4=-z 5=+z
+// value: neighbour value (sum of the four fine cells for a finer neighbour)
+// coef:  the stored face this row applies (own face for dir<0, the +side
+//        cell's stored face for dir>0; first fine cell for a finer +side)
+bool NeighborVal(uint level, uint bi, int lx, int ly, int lz, uint dir,
+                 out float value, out float coef)
+{
+    value = 0; coef = 0;
+    uint axis = dir >> 1;
+    bool neg = (dir & 1) == 0;
+    int dx = axis == 0 ? (neg ? -1 : 1) : 0;
+    int dy = axis == 1 ? (neg ? -1 : 1) : 0;
+    int dz = axis == 2 ? (neg ? -1 : 1) : 0;
+    int w = (int)Width(level);
+    int bx = (int)bi % _GridW;
+    int by = ((int)bi / _GridW) % _GridW;
+    int bz = (int)bi / (_GridW * _GridW);
+    int2 info = _Info[bi];
+    uint ownIdx = (uint)info.y + I3((uint)lx, (uint)ly, (uint)lz, (uint)w);
+    float4 own = _Coef[ownIdx];
+
+    int nx = lx + dx, ny = ly + dy, nz = lz + dz;
+    if (nx >= 0 && nx < w && ny >= 0 && ny < w && nz >= 0 && nz < w)
+    {
+        uint ni = (uint)info.y + I3((uint)nx, (uint)ny, (uint)nz, (uint)w);
+        value = _X[ni];
+        coef = neg ? FaceC(own, axis) : FaceC(_Coef[ni], axis);
+        return true;
+    }
+
+    int nbx = bx + dx, nby = by + dy, nbz = bz + dz;
+    if (!InDomain(nbx, nby, nbz)) return false;
+    uint nbi = BlockIdx((uint)nbx, (uint)nby, (uint)nbz);
+    int2 ninfo = _Info[nbi];
+    int nL = ninfo.x;
+    int nw = (int)Width((uint)nL);
+    int p1 = axis == 0 ? ly : lx;
+    int p2 = axis == 0 ? lz : (axis == 1 ? lz : ly);
+
+    if (nL == (int)level)
+    {
+        int3 q = NeighborLocal(axis, dir, nw, p1, p2);
+        uint ni = (uint)ninfo.y + I3((uint)q.x, (uint)q.y, (uint)q.z, (uint)nw);
+        value = _X[ni];
+        coef = neg ? FaceC(own, axis) : FaceC(_Coef[ni], axis);
+    }
+    else if (nL > (int)level)
+    {
+        int3 q = NeighborLocal(axis, dir, nw, p1 >> 1, p2 >> 1);
+        uint ni = (uint)ninfo.y + I3((uint)q.x, (uint)q.y, (uint)q.z, (uint)nw);
+        value = _X[ni];
+        coef = neg ? FaceC(own, axis) : FaceC(_Coef[ni], axis);
+    }
+    else
+    {
+        float s = 0;
+        uint first = 0;
+        for (int v = 0; v < 2; v++)
+        for (int u = 0; u < 2; u++)
+        {
+            int3 q = NeighborLocal(axis, dir, nw, (p1 << 1) + u, (p2 << 1) + v);
+            uint ni = (uint)ninfo.y + I3((uint)q.x, (uint)q.y, (uint)q.z, (uint)nw);
+            if (u == 0 && v == 0) first = ni;
+            s += _X[ni];
+        }
+        value = s;
+        coef = neg ? FaceC(own, axis) : FaceC(_Coef[first], axis);
+    }
+    return true;
+}
+
+float NeighborSum(uint level, uint bi, int lx, int ly, int lz)
+{
+    float s = 0;
+    for (uint d = 0; d < 6; d++)
+    {
+        float v, k;
+        if (NeighborVal(level, bi, lx, ly, lz, d, v, k)) s += k * v;
+    }
+    return s;
+}
+
+[numthreads(64, 1, 1)]
+void Smooth(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    uint bi = gid.x;
+    int2 info = _Info[bi];
+    int lv = info.x;
+    if (lv != _Level) return;
+    uint w = Width((uint)lv);
+    int bx = (int)bi % _GridW;
+    int by = ((int)bi / _GridW) % _GridW;
+    int bz = (int)bi / (_GridW * _GridW);
+    uint n = w * w * w;
+
+    for (uint i = gi; i < n; i += 64)
+    {
+        int lx = (int)(i % w);
+        int ly = (int)((i / w) % w);
+        int lz = (int)(i / (w * w));
+        int gx = bx * (int)w + lx;
+        int gy = by * (int)w + ly;
+        int gz = bz * (int)w + lz;
+        if (((gx + gy + gz) & 1) != _Phase) continue;
+
+        uint idx = (uint)info.y + i;
+        float diag = _Coef[idx].x;
+        if (abs(diag) < 1e-6) continue;
+        float sum = NeighborSum((uint)lv, bi, lx, ly, lz);
+        _X[idx] = lerp(_X[idx], (_B[idx] - sum) / diag, _Omega);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void Restrict(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    uint bi = gid.x;
+    int2 infoF = _Info[bi];
+    int2 infoC = _InfoC[bi];
+    uint lf = (uint)infoF.x;
+    uint lc = (uint)infoC.x;
+    uint w = Width(lf);
+    uint wC = Width(lc);
+    uint nC = wC * wC * wC;
+
+    for (uint i = gi; i < nC; i += 64) _XC[(uint)infoC.y + i] = 0;
+
+    if (lf < lc)
+    {
+        for (uint ci = gi; ci < nC; ci += 64)
+        {
+            int cx = (int)(ci % wC);
+            int cy = (int)((ci / wC) % wC);
+            int cz = (int)(ci / (wC * wC));
+            float s = 0;
+            for (int zz = 0; zz < 2; zz++)
+            for (int yy = 0; yy < 2; yy++)
+            for (int xx = 0; xx < 2; xx++)
+            {
+                int fx = cx * 2 + xx, fy = cy * 2 + yy, fz = cz * 2 + zz;
+                uint fi = (uint)infoF.y + I3((uint)fx, (uint)fy, (uint)fz, w);
+                float diag = _Coef[fi].x;
+                float nsum = NeighborSum(lf, bi, fx, fy, fz);
+                s += _B[fi] - (nsum + diag * _X[fi]);
+            }
+            _BC[(uint)infoC.y + ci] = s;
+        }
+    }
+    else
+    {
+        uint n = w * w * w;
+        for (uint i = gi; i < n; i += 64)
+        {
+            int lx = (int)(i % w);
+            int ly = (int)((i / w) % w);
+            int lz = (int)(i / (w * w));
+            uint fi = (uint)infoF.y + i;
+            float diag = _Coef[fi].x;
+            float nsum = NeighborSum(lf, bi, lx, ly, lz);
+            _BC[(uint)infoC.y + i] = _B[fi] - (nsum + diag * _X[fi]);
+        }
+    }
+}
+
+[numthreads(64, 1, 1)]
+void Prolongate(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    uint bi = gid.x;
+    int2 infoF = _Info[bi];
+    int2 infoC = _InfoC[bi];
+    uint lf = (uint)infoF.x;
+    uint lc = (uint)infoC.x;
+    uint w = Width(lf);
+    uint wC = Width(lc);
+
+    if (lf < lc)
+    {
+        for (uint ci = gi; ci < wC * wC * wC; ci += 64)
+        {
+            float e = _XC[(uint)infoC.y + ci];
+            int cx = (int)(ci % wC);
+            int cy = (int)((ci / wC) % wC);
+            int cz = (int)(ci / (wC * wC));
+            for (int zz = 0; zz < 2; zz++)
+            for (int yy = 0; yy < 2; yy++)
+            for (int xx = 0; xx < 2; xx++)
+            {
+                uint fi = (uint)infoF.y + I3((uint)(cx * 2 + xx), (uint)(cy * 2 + yy),
+                                             (uint)(cz * 2 + zz), w);
+                _X[fi] += e;
+            }
+        }
+    }
+    else
+    {
+        for (uint i = gi; i < w * w * w; i += 64)
+            _X[(uint)infoF.y + i] += _XC[(uint)infoC.y + i];
+    }
+}
+
+uint CoarseCell(uint gx, uint gy, uint gz, uint w)
+{
+    uint bi = BlockIdx(gx / w, gy / w, gz / w);
+    return (uint)_Info[bi].y + I3(gx % w, gy % w, gz % w, w);
+}
+
+void CoarseStep(uint gx, uint gy, uint gz, uint w, uint g)
+{
+    uint idx = CoarseCell(gx, gy, gz, w);
+    float4 c = _Coef[idx];
+    float nsum = 0;
+    if (gx > 0) nsum += c.y * _X[CoarseCell(gx - 1, gy, gz, w)];
+    if (gx + 1 < g) { uint ni = CoarseCell(gx + 1, gy, gz, w); nsum += _Coef[ni].y * _X[ni]; }
+    if (gy > 0) nsum += c.z * _X[CoarseCell(gx, gy - 1, gz, w)];
+    if (gy + 1 < g) { uint ni = CoarseCell(gx, gy + 1, gz, w); nsum += _Coef[ni].z * _X[ni]; }
+    if (gz > 0) nsum += c.w * _X[CoarseCell(gx, gy, gz - 1, w)];
+    if (gz + 1 < g) { uint ni = CoarseCell(gx, gy, gz + 1, w); nsum += _Coef[ni].w * _X[ni]; }
+    _X[idx] = lerp(_X[idx], (_B[idx] - nsum) / c.x, 1.3);
+}
+
+// Coarsest level: one group covers the whole coarse grid (<= 8^3 = 512
+// cells). The old version was 16 red-black SOR pairs, i.e. a smoother, and
+// left the coarse problem under-solved — the known bottleneck of the V-cycle.
+// Now the group solves A x = b with Jacobi-preconditioned CG: the matvec uses
+// the same 7-point coefficients as CoarseStep, reductions go through
+// groupshared, and the constant (A*1 = 0) is projected from r every step.
+// A fixed iteration count keeps every barrier in uniform control flow.
+groupshared float gX[512];
+groupshared float gR[512];
+groupshared float gP[512];
+groupshared float gAP[512];
+groupshared float gWarp[32];
+groupshared float gTotal;
+
+// Wave reduction + one cross-warp step: two barriers instead of the ten a
+// naive 512-entry tree needs. The coarse solve is one group, so barrier
+// count dominates its cost.
+float GroupSum(float v, uint gi)
+{
+    float sum = WaveActiveSum(v);
+    uint lane = WaveGetLaneIndex();
+    uint waveSize = WaveGetLaneCount();
+    uint warp = gi / waveSize;
+    if (lane == 0u) gWarp[warp] = sum;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gi == 0u)
+    {
+        float t = 0.0f;
+        uint waves = (512u + waveSize - 1u) / waveSize;
+        for (uint i = 0u; i < waves; i++) t += gWarp[i];
+        gTotal = t;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return gTotal;
+}
+
+// A * (groupshared values). The dispatch coordinate IS the coarse cell, so
+// neighbours sit at groupIndex +-1/+-8/+-64; coefficients are read through
+// CoarseCell because the buffer layout may differ from the dispatch order.
+float CoarseApplyX(uint3 id, uint gi, bool valid, uint w, uint g)
+{
+    if (!valid) return 0.0f;
+    uint idx = CoarseCell(id.x, id.y, id.z, w);
+    float4 c = _Coef[idx];
+    float s = c.x * gX[gi];
+    if (id.x > 0) s += c.y * gX[gi - 1u];
+    if (id.x + 1 < g) s += _Coef[CoarseCell(id.x + 1, id.y, id.z, w)].y * gX[gi + 1u];
+    if (id.y > 0) s += c.z * gX[gi - 8u];
+    if (id.y + 1 < g) s += _Coef[CoarseCell(id.x, id.y + 1, id.z, w)].z * gX[gi + 8u];
+    if (id.z > 0) s += c.w * gX[gi - 64u];
+    if (id.z + 1 < g) s += _Coef[CoarseCell(id.x, id.y, id.z + 1, w)].w * gX[gi + 64u];
+    return s;
+}
+
+float CoarseApplyP(uint3 id, uint gi, bool valid, uint w, uint g)
+{
+    if (!valid) return 0.0f;
+    uint idx = CoarseCell(id.x, id.y, id.z, w);
+    float4 c = _Coef[idx];
+    float s = c.x * gP[gi];
+    if (id.x > 0) s += c.y * gP[gi - 1u];
+    if (id.x + 1 < g) s += _Coef[CoarseCell(id.x + 1, id.y, id.z, w)].y * gP[gi + 1u];
+    if (id.y > 0) s += c.z * gP[gi - 8u];
+    if (id.y + 1 < g) s += _Coef[CoarseCell(id.x, id.y + 1, id.z, w)].z * gP[gi + 8u];
+    if (id.z > 0) s += c.w * gP[gi - 64u];
+    if (id.z + 1 < g) s += _Coef[CoarseCell(id.x, id.y, id.z + 1, w)].w * gP[gi + 64u];
+    return s;
+}
+
+[numthreads(8, 8, 8)]
+void CoarseSolve(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    uint w = Width((uint)_TopLevel);
+    uint g = (uint)_GridW * w;
+    bool valid = id.x < g && id.y < g && id.z < g;
+    uint idx = valid ? CoarseCell(id.x, id.y, id.z, w) : 0u;
+    float invN = 1.0f / (float)(g * g * g);
+
+    float b = valid ? _B[idx] : 0.0f;
+    gX[gi] = valid ? _X[idx] : 0.0f;
+    gR[gi] = 0.0f;
+    gP[gi] = 0.0f;
+    gAP[gi] = 0.0f;
+    GroupMemoryBarrierWithGroupSync();
+
+    // r = b - A x, then remove the nullspace constant.
+    gR[gi] = b - CoarseApplyX(id, gi, valid, w, g);
+    if (!valid) gR[gi] = 0.0f;
+    GroupMemoryBarrierWithGroupSync();
+    float mean = GroupSum(gR[gi], gi) * invN;
+    gR[gi] -= mean;
+    GroupMemoryBarrierWithGroupSync();
+
+    float diag = valid ? max(_Coef[idx].x, 1e-6f) : 1.0f;
+    gP[gi] = gR[gi] / diag;
+    float rz = GroupSum(gR[gi] * gP[gi], gi);
+    GroupMemoryBarrierWithGroupSync();
+
+    // Uniform count (a uniform loop keeps the barriers legal); generous
+    // because the coarse operator can carry the 1000:1 mobility contrast.
+    // Exposed as a uniform so A/B timing needs no recompile.
+    for (int it = 0; it < _CoarseIters; it++)
+    {
+        gAP[gi] = CoarseApplyP(id, gi, valid, w, g);
+        GroupMemoryBarrierWithGroupSync();
+        float pAp = GroupSum(gP[gi] * gAP[gi], gi);
+        float alpha = rz / max(pAp, 1e-20f);
+        GroupMemoryBarrierWithGroupSync();
+
+        gX[gi] += alpha * gP[gi];
+        gR[gi] -= alpha * gAP[gi];
+        GroupMemoryBarrierWithGroupSync();
+
+        float m = GroupSum(gR[gi], gi) * invN;
+        gR[gi] -= m;
+        GroupMemoryBarrierWithGroupSync();
+
+        float z = gR[gi] / diag;
+        float rzNew = GroupSum(gR[gi] * z, gi);
+        float beta = rzNew / max(rz, 1e-20f);
+        GroupMemoryBarrierWithGroupSync();
+
+        gP[gi] = z + beta * gP[gi];
+        rz = rzNew;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (valid) _X[idx] = gX[gi];
+}
+
+[numthreads(64, 1, 1)]
+void MatVec(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    uint bi = gid.x;
+    int2 info = _Info[bi];
+    uint level = (uint)info.x;
+    uint w = Width(level);
+    for (uint i = gi; i < w * w * w; i += 64)
+    {
+        int lx = (int)(i % w);
+        int ly = (int)((i / w) % w);
+        int lz = (int)(i / (w * w));
+        uint idx = (uint)info.y + i;
+        float diag = _Coef[idx].x;
+        float s = NeighborSum(level, bi, lx, ly, lz);
+        _Out[idx] = s + diag * _X[idx];
+    }
+}
+
+[numthreads(64, 1, 1)]
+void Residual(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    uint bi = gid.x;
+    int2 info = _Info[bi];
+    uint level = (uint)info.x;
+    uint w = Width(level);
+    for (uint i = gi; i < w * w * w; i += 64)
+    {
+        int lx = (int)(i % w);
+        int ly = (int)((i / w) % w);
+        int lz = (int)(i / (w * w));
+        uint idx = (uint)info.y + i;
+        float diag = _Coef[idx].x;
+        float s = NeighborSum(level, bi, lx, ly, lz);
+        _Out[idx] = _B[idx] - (s + diag * _X[idx]);
+    }
+}
+
+groupshared float gDot[256];
+
+[numthreads(256, 1, 1)]
+void DotPartial(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    uint base = gid.x * 256 + gi;
+    float v = (base < (uint)_N) ? _A[base] * _V[base] : 0;
+    gDot[gi] = v;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 128; s > 0; s >>= 1)
+    {
+        if (gi < s) gDot[gi] += gDot[gi + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0) _Partials[gid.x] = gDot[0];
+}
+
+[numthreads(256, 1, 1)]
+void CopyVec(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x < _N) _Out[id.x] = _A[id.x];
+}
+
+[numthreads(256, 1, 1)]
+void ZeroVec(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x < _N) _Out[id.x] = 0;
+}
+
+// _Out = _A + _Alpha * _V  (used for both x += a p and p = z + b p; the
+// destination is a separate buffer, the caller swaps references)
+[numthreads(256, 1, 1)]
+void Axpy(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x < _N) _Out[id.x] = _A[id.x] + _Alpha * _V[id.x];
+}
+
+// ===========================================================================
+// Fully-GPU coefficient / RHS build. The CPU still produces the block/cell
+// layout (_Info), but the level-0 face coefficients, the Galerkin pyramid and
+// the RHS are computed here from the phase (RInt) and divergence (RFloat)
+// textures of the P2G front end.
+// ===========================================================================
+Texture3D<uint> _PhaseR;
+Texture3D<float> _DivR;
+int _PhaseMobility;
+int _UsePhysicalFaceGeometry;
+RWStructuredBuffer<float4> _CoefW;
+
+bool WaterAt(int3 c)
+{
+    int f = _GridW * _BaseWidth;
+    c = clamp(c, int3(0, 0, 0), int3(f - 1, f - 1, f - 1));
+    return (_PhaseR[c] & 256u) != 0u;
+}
+
+float FaceMobility(bool a, bool b)
+{
+    if (_PhaseMobility == 0) return 1.0f;
+    float ra = a ? 1000.0f : 1.0f;
+    float rb = b ? 1000.0f : 1.0f;
+    return 2000.0f / (ra + rb);
+}
+
+// Fine cell whose centre represents (block, local) at this level.
+int3 FineCentre(int3 block, int3 local, int level)
+{
+    int h = 1 << level;
+    return block * _BaseWidth + local * h + int3(h >> 1, h >> 1, h >> 1);
+}
+
+// Same neighbour semantics as the CPU NeighborCells, returned as fine cells to
+// sample the phase at (four cells for a finer neighbour).
+bool NeighborCentres(int3 block, int lx, int ly, int lz, int level, int dir,
+                     out int3 c0, out int3 c1, out int3 c2, out int3 c3,
+                     out bool sameLevel, out bool finer)
+{
+    c0 = c1 = c2 = c3 = int3(0, 0, 0);
+    sameLevel = false;
+    finer = false;
+    int w = (int)Width((uint)level);
+    int axis = dir >> 1;
+    bool negative = (dir & 1) == 0;
+    int3 d = int3(0, 0, 0);
+    d[axis] = negative ? -1 : 1;
+
+    int nx = lx + d.x, ny = ly + d.y, nz = lz + d.z;
+    if (nx >= 0 && nx < w && ny >= 0 && ny < w && nz >= 0 && nz < w)
+    {
+        sameLevel = true;
+        c0 = FineCentre(block, int3(nx, ny, nz), level);
+        return true;
+    }
+
+    int3 blockN = block + d;
+    if (!InDomain(blockN.x, blockN.y, blockN.z)) return false;
+    int nbi = (int)BlockIdx((uint)blockN.x, (uint)blockN.y, (uint)blockN.z);
+    int2 infoN = _Info[nbi];
+    int nL = infoN.x;
+    if (nL < 0) return false;
+    int nw = (int)Width((uint)nL);
+    int p1 = axis == 0 ? ly : lx;
+    int p2 = axis == 0 ? lz : (axis == 1 ? lz : ly);
+
+    if (nL == level)
+    {
+        sameLevel = true;
+        c0 = FineCentre(blockN, NeighborLocal((uint)axis, (uint)dir, nw, p1, p2), nL);
+    }
+    else if (nL > level)
+    {
+        c0 = FineCentre(blockN, NeighborLocal((uint)axis, (uint)dir, nw, p1 >> 1, p2 >> 1), nL);
+    }
+    else
+    {
+        finer = true;
+        c0 = FineCentre(blockN, NeighborLocal((uint)axis, (uint)dir, nw, (p1 << 1) + 0, (p2 << 1) + 0), nL);
+        c1 = FineCentre(blockN, NeighborLocal((uint)axis, (uint)dir, nw, (p1 << 1) + 1, (p2 << 1) + 0), nL);
+        c2 = FineCentre(blockN, NeighborLocal((uint)axis, (uint)dir, nw, (p1 << 1) + 0, (p2 << 1) + 1), nL);
+        c3 = FineCentre(blockN, NeighborLocal((uint)axis, (uint)dir, nw, (p1 << 1) + 1, (p2 << 1) + 1), nL);
+    }
+    return true;
+}
+
+[numthreads(64, 1, 1)]
+void BuildBaseCoef(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int bi = (int)gid.x;
+    int2 info = _Info[bi];
+    int level = info.x;
+    if (level < 0) return;
+    int w = (int)Width((uint)level);
+    int3 block = int3(bi % _GridW, (bi / _GridW) % _GridW, bi / (_GridW * _GridW));
+    uint n = (uint)(w * w * w);
+
+    for (uint i = gi; i < n; i += 64)
+    {
+        int lx = (int)(i % (uint)w);
+        int ly = (int)((i / (uint)w) % (uint)w);
+        int lz = (int)(i / (uint)(w * w));
+        bool wself = WaterAt(FineCentre(block, int3(lx, ly, lz), level));
+
+        float wx = 0.0f, wy = 0.0f, wz = 0.0f, dsum = 0.0f;
+        [unroll]
+        for (int dir = 0; dir < 6; dir++)
+        {
+            int3 c0, c1, c2, c3;
+            bool same, finer;
+            if (!NeighborCentres(block, lx, ly, lz, level, dir, c0, c1, c2, c3, same, finer))
+                continue;
+
+            float k;
+            if (!finer)
+                k = (same ? 1.0f : 2.0f / 3.0f) * FaceMobility(wself, WaterAt(c0));
+            else
+                k = (2.0f / 3.0f) * 0.25f *
+                    (FaceMobility(wself, WaterAt(c0)) + FaceMobility(wself, WaterAt(c1)) +
+                     FaceMobility(wself, WaterAt(c2)) + FaceMobility(wself, WaterAt(c3)));
+
+            // In fine units, area / centre distance = h for equal
+            // neighbours and (2/3)*min(h,hN) for a 2:1 interface.
+            if (_UsePhysicalFaceGeometry != 0)
+                k *= (1 << level) / (finer ? 2.0 : 1.0);
+
+            int axis = dir >> 1;
+            if ((dir & 1) == 0)
+            {
+                if (axis == 0) wx = k;
+                else if (axis == 1) wy = k;
+                else wz = k;
+            }
+            dsum += finer ? 4.0f * k : k;
+        }
+
+        _CoefW[(uint)info.y + I3((uint)lx, (uint)ly, (uint)lz, (uint)w)] =
+            float4(dsum, -wx, -wy, -wz);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void RestrictCoef(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int bi = (int)gid.x;
+    int2 infoF = _Info[bi];
+    int2 infoC = _InfoC[bi];
+    int lf = infoF.x, lc = infoC.x;
+    if (lf < 0 || lc < 0) return;
+    int wF = (int)Width((uint)lf);
+    int wC = (int)Width((uint)lc);
+    uint offF = (uint)infoF.y;
+    uint offC = (uint)infoC.y;
+
+    if (lf < lc)
+    {
+        uint nC = (uint)(wC * wC * wC);
+        for (uint i = gi; i < nC; i += 64)
+        {
+            int cx = (int)(i % (uint)wC);
+            int cy = (int)((i / (uint)wC) % (uint)wC);
+            int cz = (int)(i / (uint)(wC * wC));
+            float4 acc = float4(0, 0, 0, 0);
+            [unroll]
+            for (int zz = 0; zz < 2; zz++)
+            [unroll]
+            for (int yy = 0; yy < 2; yy++)
+            [unroll]
+            for (int xx = 0; xx < 2; xx++)
+            {
+                uint fi = offF + I3((uint)(cx * 2 + xx), (uint)(cy * 2 + yy),
+                                    (uint)(cz * 2 + zz), (uint)wF);
+                float4 f = _Coef[fi];
+                acc.x += f.x;
+                if (xx == 0) acc.y += f.y; else acc.x += f.y * 2.0f;
+                if (yy == 0) acc.z += f.z; else acc.x += f.z * 2.0f;
+                if (zz == 0) acc.w += f.w; else acc.x += f.w * 2.0f;
+            }
+            _CoefW[offC + I3((uint)cx, (uint)cy, (uint)cz, (uint)wC)] = acc;
+        }
+    }
+    else
+    {
+        // Same level: copy, and ×4 the faces toward neighbours that coarsened.
+        int3 block = int3(bi % _GridW, (bi / _GridW) % _GridW, bi / (_GridW * _GridW));
+        bool leftCoarsened = block.x > 0 && _Info[bi - 1].x < _InfoC[bi - 1].x;
+        bool bottomCoarsened = block.y > 0 && _Info[bi - _GridW].x < _InfoC[bi - _GridW].x;
+        bool backCoarsened = block.z > 0 && _Info[bi - _GridW * _GridW].x < _InfoC[bi - _GridW * _GridW].x;
+
+        uint nF = (uint)(wF * wF * wF);
+        for (uint i = gi; i < nF; i += 64)
+        {
+            int x = (int)(i % (uint)wF);
+            int y = (int)((i / (uint)wF) % (uint)wF);
+            int z = (int)(i / (uint)(wF * wF));
+            float4 f = _Coef[offF + I3((uint)x, (uint)y, (uint)z, (uint)wF)];
+            if (x == 0 && leftCoarsened) f.y *= 4.0f;
+            if (y == 0 && bottomCoarsened) f.z *= 4.0f;
+            if (z == 0 && backCoarsened) f.w *= 4.0f;
+            _CoefW[offC + I3((uint)x, (uint)y, (uint)z, (uint)wF)] = f;
+        }
+    }
+}
+
+[numthreads(64, 1, 1)]
+void BuildRhs(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int bi = (int)gid.x;
+    int2 info = _Info[bi];
+    int level = info.x;
+    if (level < 0) return;
+    int w = (int)Width((uint)level);
+    int h = 1 << level;
+    float h3 = (float)(h * h * h);
+    int3 block = int3(bi % _GridW, (bi / _GridW) % _GridW, bi / (_GridW * _GridW));
+    uint n = (uint)(w * w * w);
+    for (uint i = gi; i < n; i += 64)
+    {
+        int lx = (int)(i % (uint)w);
+        int ly = (int)((i / (uint)w) % (uint)w);
+        int lz = (int)(i / (uint)(w * w));
+        int3 c = FineCentre(block, int3(lx, ly, lz), level);
+        _B[(uint)info.y + i] = _DivR[c] * h3;
+    }
+}
+
+
+// Fixed-layout projection probe. The positive-side cell owns the negative
+// face, split into four stored subfaces when its neighbour is finer. Fluxes
+// are signed along +axis and already include the fine-unit face area.
+RWStructuredBuffer<float4> _FaceFlux;
+StructuredBuffer<float4> _FaceFluxR;
+StructuredBuffer<int2> _FineBlockInfos;
+StructuredBuffer<float3> _FineVelocity;
+RWStructuredBuffer<float3> _ProjectedFineVelocity;
+StructuredBuffer<float> _Pressure;
+RWStructuredBuffer<float4> _FluxStats;
+float _GravityStep;
+int _ProjectionCase;
+
+int3 BlockCoord(uint block)
+{
+    return int3(block % _GridW, (block / _GridW) % _GridW, block / (_GridW * _GridW));
+}
+
+int3 CellOrigin(uint block, uint i, uint width, int h)
+{
+    return BlockCoord(block) * _BaseWidth + int3(i % width, (i / width) % width, i / (width * width)) * h;
+}
+
+uint LocateProjectionCell(int3 fine, out int3 origin, out int h)
+{
+    int3 block = fine / _BaseWidth;
+    int2 info = _Info[BlockIdx(block.x, block.y, block.z)];
+    h = 1 << info.x;
+    int3 local = (fine - block * _BaseWidth) / h;
+    origin = block * _BaseWidth + local * h;
+    return (uint)info.y + I3(local.x, local.y, local.z, Width(info.x));
+}
+
+// The lower fine-grid corner of each subface, expressed on the + side.
+int3 SubfaceCorner(int3 origin, int t0, int t1, int tap, int step)
+{
+    origin[t0] += (tap & 1) * step;
+    origin[t1] += (tap >> 1) * step;
+    return origin;
+}
+
+float ProjectionSeedVelocity(float3 face, int axis)
+{
+    if (_ProjectionCase != 2) return 0;
+    float3 q = face * (6.2831853 / (_GridW * _BaseWidth));
+    float3 velocity = 0.2 * float3(sin(q.x) * cos(q.y),
+                                   sin(q.y) * cos(q.z),
+                                   sin(q.z) * cos(q.x));
+    return velocity[axis];
+}
+
+// P2G MAC components live on each fine cell's negative faces, including
+// faces whose positive-side cell is in another L0 block. No particle
+// velocity is specified on coarse faces in this initial, single-step test.
+float ReadP2GFace(int3 cell, int axis)
+{
+    int3 block = cell / _BaseWidth;
+    int2 info = _FineBlockInfos[BlockIdx(block.x, block.y, block.z)];
+    if (info.x != 0) return 0;
+    int3 local = cell - block * _BaseWidth;
+    return _FineVelocity[(uint)info.y + I3(local.x, local.y, local.z, _BaseWidth)][axis];
+}
+
+StructuredBuffer<float4> _PreviousAdvectedFlux;
+StructuredBuffer<uint> _FineCoverage;
+int _HasPreviousFlux;
+
+void BuildFaceFlux(uint block, uint lane, bool useP2G, bool carryGrid)
+{
+    int2 info = _Info[block];
+    uint width = Width(info.x);
+    int h = 1 << info.x;
+    for (uint i = lane; i < width * width * width; i += 64)
+    {
+        int3 origin = CellOrigin(block, i, width, h);
+        uint index = (uint)info.y + i;
+        float retainedMax = 0;
+        uint retainedFaces = 0;
+        [unroll]
+        for (int axis = 0; axis < 3; axis++)
+        {
+            float4 flux = 0;
+            // No flow through domain walls; the positive wall is implicit.
+            if (origin[axis] > 0)
+            {
+                int3 across = origin;
+                across[axis]--;
+                int3 neighborOrigin;
+                int neighborH;
+                LocateProjectionCell(across, neighborOrigin, neighborH);
+                int step = min(h, neighborH);
+                int taps = neighborH < h ? 4 : 1;
+                int t0 = (axis + 1) % 3, t1 = (axis + 2) % 3;
+                for (int tap = 0; tap < taps; tap++)
+                {
+                    int3 face = SubfaceCorner(origin, t0, t1, tap, step);
+                    float area = step * step;
+                    float volumeFlux = 0;
+                    if (carryGrid)
+                    {
+                        int2 fine = _FineBlockInfos[block];
+                        uint packed = (uint)fine.y + i;
+                        // The owner of a fine MAC face must be L0 for P2G to write it.
+                        if (fine.x == 0 && (_FineCoverage[packed] & (1u << axis)) != 0)
+                            volumeFlux = _FineVelocity[packed][axis] * area;
+                        else if (_HasPreviousFlux != 0)
+                        {
+                            volumeFlux = _PreviousAdvectedFlux[3 * index + axis][tap];
+                            retainedMax = max(retainedMax, abs(volumeFlux) / area);
+                            retainedFaces += volumeFlux != 0 ? 1u : 0u;
+                        }
+                    }
+                    else if (useP2G)
+                    {
+                        if (step == 1) volumeFlux = ReadP2GFace(face, axis) * area;
+                    }
+                    else
+                    {
+                        float3 center = face;
+                        center[t0] += 0.5 * step;
+                        center[t1] += 0.5 * step;
+                        volumeFlux = ProjectionSeedVelocity(center, axis) * area;
+                    }
+                    // Volume flux, not momentum. Only pressure uses mobility.
+                    flux[tap] = volumeFlux + (axis == 1 ? _GravityStep * area : 0.0);
+                }
+            }
+            _FaceFlux[3 * index + axis] = flux;
+        }
+        if (carryGrid) _FluxStats[index] = float4(retainedMax, retainedFaces, 0, 0);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void InitFaceFlux(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    BuildFaceFlux(gid.x, gi, false, false);
+}
+
+[numthreads(64, 1, 1)]
+void BuildFaceFluxFromVelocity(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    BuildFaceFlux(gid.x, gi, true, false);
+}
+
+[numthreads(64, 1, 1)]
+void BuildFaceFluxFromHistory(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    BuildFaceFlux(gid.x, gi, true, true);
+}
+
+float PositiveFaceFlux(int3 across, int h, int axis)
+{
+    int3 neighborOrigin;
+    int neighborH;
+    uint neighbor = LocateProjectionCell(across, neighborOrigin, neighborH);
+    int t0 = (axis + 1) % 3, t1 = (axis + 2) % 3;
+    if (neighborH > h)
+    {
+        int tap = (across[t0] - neighborOrigin[t0]) / h + 2 * ((across[t1] - neighborOrigin[t1]) / h);
+        return _FaceFluxR[3 * neighbor + axis][tap];
+    }
+    if (neighborH == h) return _FaceFluxR[3 * neighbor + axis].x;
+
+    float net = 0;
+    [unroll]
+    for (int tap = 0; tap < 4; tap++)
+    {
+        int3 corner = SubfaceCorner(across, t0, t1, tap, neighborH);
+        uint fine = LocateProjectionCell(corner, neighborOrigin, neighborH);
+        net += _FaceFluxR[3 * fine + axis].x;
+    }
+    return net;
+}
+
+[numthreads(64, 1, 1)]
+void MeasureFaceFlux(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int2 info = _Info[gid.x];
+    uint width = Width(info.x);
+    int h = 1 << info.x;
+    int domain = _GridW * _BaseWidth;
+    for (uint i = gi; i < width * width * width; i += 64)
+    {
+        int3 origin = CellOrigin(gid.x, i, width, h);
+        uint index = (uint)info.y + i;
+        float net = 0, speed = 0, crossSpeed = 0;
+        uint mixedFaces = 0;
+        [unroll]
+        for (int axis = 0; axis < 3; axis++)
+        {
+            float4 inflow = _FaceFluxR[3 * index + axis];
+            net -= dot(inflow, float4(1, 1, 1, 1));
+            int3 across = origin;
+            across[axis] += h;
+            if (across[axis] < domain) net += PositiveFaceFlux(across, h, axis);
+            if (origin[axis] == 0) continue;
+
+            across = origin;
+            across[axis]--;
+            int3 neighborOrigin;
+            int neighborH;
+            LocateProjectionCell(across, neighborOrigin, neighborH);
+            int step = min(h, neighborH);
+            float4 v = abs(inflow) / (step * step);
+            float peak = max(max(v.x, v.y), max(v.z, v.w));
+            speed = max(speed, peak);
+            if (neighborH == h) continue;
+            crossSpeed = max(crossSpeed, peak);
+            bool water = WaterAt(origin + h / 2);
+            int taps = neighborH < h ? 4 : 1;
+            for (int tap = 0; tap < taps; tap++)
+            {
+                int3 corner = SubfaceCorner(across, (axis + 1) % 3, (axis + 2) % 3, tap, step);
+                int3 otherOrigin;
+                int otherH;
+                LocateProjectionCell(corner, otherOrigin, otherH);
+                mixedFaces += water != WaterAt(otherOrigin + otherH / 2) ? 1u : 0u;
+            }
+        }
+        _Out[index] = net;
+        _FluxStats[index] = float4(net, speed, crossSpeed, mixedFaces);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void ApplyPressureToFlux(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int2 info = _Info[gid.x];
+    uint width = Width(info.x);
+    int h = 1 << info.x;
+    for (uint i = gi; i < width * width * width; i += 64)
+    {
+        int3 origin = CellOrigin(gid.x, i, width, h);
+        uint index = (uint)info.y + i;
+        [unroll]
+        for (int axis = 0; axis < 3; axis++)
+        {
+            if (origin[axis] == 0) continue;
+            int3 across = origin;
+            across[axis]--;
+            int3 neighborOrigin;
+            int neighborH;
+            uint neighbor = LocateProjectionCell(across, neighborOrigin, neighborH);
+            float k = -FaceC(_Coef[index], axis);
+            float4 flux = _FaceFlux[3 * index + axis];
+            // A is positive semidefinite and b is outward net flux. Adding
+            // k*(pRight-pLeft) to the +axis flux gives net' = b - A*p.
+            flux.x += k * (_Pressure[index] - _Pressure[neighbor]);
+            if (neighborH < h)
+            {
+                for (int tap = 1; tap < 4; tap++)
+                {
+                    int3 corner = SubfaceCorner(across, (axis + 1) % 3, (axis + 2) % 3, tap, neighborH);
+                    uint fine = LocateProjectionCell(corner, neighborOrigin, neighborH);
+                    flux[tap] += k * (_Pressure[index] - _Pressure[fine]);
+                }
+            }
+            _FaceFlux[3 * index + axis] = flux;
+        }
+    }
+}
+
+// Both buffers use the same block order, but the pressure LUT also allocates
+// coarse cells. Copy using the two separate offsets. Every negative face of
+// an L0 cell has unit area in fine-grid units, even next to a coarser cell.
+[numthreads(64, 1, 1)]
+void ExportProjectedFineVelocity(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int2 fine = _FineBlockInfos[gid.x];
+    if (fine.x != 0) return;
+    int2 grid = _Info[gid.x];
+    uint count = (uint)(_BaseWidth * _BaseWidth * _BaseWidth);
+    for (uint i = gi; i < count; i += 64)
+    {
+        uint face = 3 * ((uint)grid.y + i);
+        _ProjectedFineVelocity[(uint)fine.y + i] = float3(
+            _FaceFluxR[face].x, _FaceFluxR[face + 1].x, _FaceFluxR[face + 2].x);
+    }
+}
+
+#include "AdaptiveBand3D_GridAdvection.hlsl"

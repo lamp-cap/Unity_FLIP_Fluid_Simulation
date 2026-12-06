@@ -122,6 +122,237 @@ NavMeshSettings:
     debug:
       m_Flags: 0
   m_NavMeshData: {fileID: 0}
+--- !u!1 &197077822
+GameObject:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  serializedVersion: 6
+  m_Component:
+  - component: {fileID: 197077824}
+  - component: {fileID: 197077826}
+  - component: {fileID: 197077828}
+  - component: {fileID: 197077827}
+  - component: {fileID: 197077829}
+  - component: {fileID: 197077830}
+  m_Layer: 0
+  m_Name: GameObject (3)
+  m_TagString: Untagged
+  m_Icon: {fileID: 0}
+  m_NavMeshLayer: 0
+  m_StaticEditorFlags: 0
+  m_IsActive: 1
+--- !u!4 &197077824
+Transform:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 197077822}
+  serializedVersion: 2
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalPosition: {x: 0.3822267, y: 2.0599189, z: 0.026931072}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_ConstrainProportionsScale: 0
+  m_Children: []
+  m_Father: {fileID: 0}
+  m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &197077826
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 197077822}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 45b0eaa98cb4e284ea4286f45c5b85bc, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  gridWidth: 8
+  baseBlockWidth: 8
+  pyramidLevels: 4
+  restLevel: 2
+  phaseMobility: 1
+  amp1: 7.62
+  len1: 31
+  phase1: 0.7
+  amp2: 4.88
+  len2: 13
+  phase2: 2.1
+  amp3: 2
+  len3: 7
+  phase3: 4
+  breakOnFailure: 1
+  dumpRows: 0
+  runSolve: 1
+  velocityNoiseCells: 1
+  rhsSeed: 1234567
+  vCycles: 20
+  pcgIterations: 30
+  solveTolerance: 0.0001
+  sweepsLevel0: 3
+  sweepsCoarse: 3
+  adaptiveRelax: 0
+  flexiblePcg: 0
+  cycleMu: 1
+  fCycle: 0
+  benchmarkCycles: 0
+  adaptiveOmega: 0.85714287
+  adaptiveSteps: 10
+  adaptiveMaxInner: 20
+  adaptiveRatio: 0.33333334
+  adaptiveSigma: 2
+--- !u!114 &197077827
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 197077822}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: dbfae2840ef4e7646adc9ccc9c03be43, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  solver: {fileID: 7200000, guid: b4d07949a63a1ec4d83567dcc5e4392a, type: 3}
+  packedSolver: {fileID: 7200000, guid: 7e541d3a732054447a9ae20fec7f166a, type: 3}
+  gridWidth: 8
+  baseBlockWidth: 16
+  pyramidLevels: 5
+  restLevel: 2
+  surfaceMid: 72
+  amp1: 2.4
+  len1: 41
+  phase1: 0.7
+  amp2: 1.6
+  len2: 29
+  phase2: 2.1
+  phaseMobility: 1
+  externalBlockLevel: 0200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000100000001000000010000000100000001000000010000000100000001000000000000000000000000000000000000000000000000000000000000000000000001000000010000000100000001000000010000000100000001000000010000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000001000000010000000100000001000000010000000100000001000000010000000000000000000000000000000000000000000000000000000000000000000000010000000100000001000000010000000100000001000000010000000100000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000010000000100000001000000010000000100000001000000010000000100000000000000000000000000000000000000000000000000000000000000000000000100000001000000010000000100000001000000010000000100000001000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000100000001000000010000000100000001000000010000000100000001000000000000000000000000000000000000000000000000000000000000000000000001000000010000000100000001000000010000000100000001000000010000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000001000000010000000100000001000000010000000100000001000000010000000000000000000000000000000000000000000000000000000000000000000000010000000100000001000000010000000100000001000000010000000100000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000010000000100000001000000010000000100000001000000010000000100000000000000000000000000000000000000000000000000000000000000000000000100000001000000010000000100000001000000010000000100000001000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000100000001000000010000000100000001000000010000000100000001000000000000000000000000000000000000000000000000000000000000000000000001000000010000000100000001000000010000000100000001000000010000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000001000000010000000100000001000000010000000100000001000000010000000000000000000000000000000000000000000000000000000000000000000000010000000100000001000000010000000100000001000000010000000100000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000020000000200000002000000
+  externalVelocity: []
+  externalWater: 
+  externalDivergence: []
+  externalPhaseTex: {fileID: 889682612}
+  externalDivergenceTex: {fileID: 496152588}
+  externalSinglePhase: 0
+  projectResidualMean: 1
+  omega: 1.3
+  coarseIterations: 64
+  sweepsLevel0: 3
+  sweepsCoarse: 3
+  cycleMu: 2
+  fCycle: 0
+  tolerance: 0.0001
+  maxIterations: 30
+  velocityNoiseCells: 8
+  rhsSeed: 1234567
+  logEachIteration: 1
+  dumpFinalResidualStats: 1
+  usePackedLevel0: 1
+  usePackedLevel1: 1
+--- !u!114 &197077828
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 197077822}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: a1ea2db8db136544883bb503524664b0, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  gridWidth: 5
+  baseBlockWidth: 4
+  pyramidLevels: 3
+  restLevel: 2
+  amp1: 0.8
+  len1: 9
+  phase1: 0.7
+  amp2: 0.5
+  len2: 7
+  phase2: 2.1
+  phaseMobility: 1
+  denseCheck: 1
+  breakOnFailure: 1
+  smootherOmega: 1.3
+  sweepsLevel0: 3
+  sweepsCoarse: 3
+  cycleMu: 1
+  fCycle: 1
+  benchmarkCycles: 0
+  runSolve: 1
+  velocityNoiseCells: 2
+  rhsSeed: 1234567
+  vCycles: 3
+  pcgIterations: 16
+  solveTolerance: 0.0001
+--- !u!114 &197077829
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 197077822}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: fe7c15202fa6d084ab2fd3ad3b70c569, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  solver: {fileID: 197077827}
+  gridWidth: 8
+  baseBlockWidth: 16
+  pyramidLevels: 5
+  restLevel: 2
+  interfaceY: 72
+  bandHalf: 6
+  slabInset: 16
+  particlesPerCell: 8
+  particleCapacity: 3000000
+  strain: 0.02
+  fCycle: 0
+  cycleMu: 1
+  omega: 1
+  sweeps: 3
+  tolerance: 0.0001
+  maxIterations: 16
+--- !u!114 &197077830
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 197077822}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 4d7f1628681020f43ae88f55f9e8f1da, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  solver: {fileID: 197077827}
+  initCs: {fileID: 7200000, guid: 24e2431d3477ff84c95242e8b1f9a066, type: 3}
+  countingSortCs: {fileID: 7200000, guid: 724ee015ac2ad264688b2097b5f347de, type: 3}
+  NBCs: {fileID: 7200000, guid: e78296ba5f5dc984fa5743f9073a8399, type: 3}
+  JFACs: {fileID: 7200000, guid: 4c34ace4f0c89214db485e7a19a7f988, type: 3}
+  splatP2GCs: {fileID: 7200000, guid: fc9258dc6f38ec445bcf9e4fe1c8c09a, type: 3}
+  projectionCs: {fileID: 7200000, guid: 319b7b50da7fdf44882e009914fb7d70, type: 3}
+  blockCs: {fileID: 7200000, guid: 8858ec19b51ac8a46b2ae898265370e4, type: 3}
+  gridWidth: 8
+  baseBlockWidth: 16
+  pyramidLevels: 5
+  restLevel: 2
+  splitY: 72
+  band: 3.5
+  particlePool: 2000000
+  strain: 0.02
+  fCycle: 0
+  cycleMu: 2
+  omega: 1.3
+  coarseIterations: 16
+  sweeps: 3
+  tolerance: 0.0001
+  maxIterations: 30
 --- !u!1 &480652242
 GameObject:
   m_ObjectHideFlags: 0
@@ -138,7 +369,7 @@ GameObject:
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
-  m_IsActive: 1
+  m_IsActive: 0
 --- !u!114 &480652243
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -172,12 +403,18 @@ MonoBehaviour:
   drawType: 0
   meshMat: {fileID: 2100000, guid: b10ed8ca361f71d4db26639892ce1e22, type: 2}
   digitMat: {fileID: 2100000, guid: a26dfe4acedb8504a9e77fee932f8775, type: 2}
-  pcgIterations: 32
+  pcgIterations: 16
   cycleMu: 1
   smootherOmega: 0.8
   maxVelocity: 50
   packedLevel0: 0
   debugSolverDots: 0
+  captureCrash: 0
+  crashResidualThreshold: 1000
+  adaptiveSolve: 0
+  minPcgIterations: 4
+  earlyStopResidual: 0.1
+  convergedRelativeResidual: 0.01
 --- !u!4 &480652244
 Transform:
   m_ObjectHideFlags: 0
@@ -193,6 +430,44 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!84 &496152588
+RenderTexture:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: 
+  m_ImageContentsHash:
+    serializedVersion: 2
+    Hash: 00000000000000000000000000000000
+  m_ForcedFallbackFormat: 4
+  m_DownscaleFallback: 0
+  m_IsAlphaChannelOptional: 0
+  serializedVersion: 5
+  m_Width: 128
+  m_Height: 128
+  m_AntiAliasing: 1
+  m_MipCount: -1
+  m_DepthStencilFormat: 0
+  m_ColorFormat: 49
+  m_MipMap: 0
+  m_GenerateMips: 1
+  m_SRGB: 0
+  m_UseDynamicScale: 0
+  m_BindMS: 0
+  m_EnableCompatibleFormat: 1
+  m_EnableRandomWrite: 1
+  m_TextureSettings:
+    serializedVersion: 2
+    m_FilterMode: 1
+    m_Aniso: 1
+    m_MipBias: 0
+    m_WrapU: 1
+    m_WrapV: 1
+    m_WrapW: 1
+  m_Dimension: 3
+  m_VolumeDepth: 128
+  m_ShadowSamplingMode: 2
 --- !u!1 &561548874
 GameObject:
   m_ObjectHideFlags: 0
@@ -307,6 +582,44 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!84 &889682612
+RenderTexture:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: 
+  m_ImageContentsHash:
+    serializedVersion: 2
+    Hash: 00000000000000000000000000000000
+  m_ForcedFallbackFormat: 4
+  m_DownscaleFallback: 0
+  m_IsAlphaChannelOptional: 0
+  serializedVersion: 5
+  m_Width: 128
+  m_Height: 128
+  m_AntiAliasing: 1
+  m_MipCount: -1
+  m_DepthStencilFormat: 0
+  m_ColorFormat: 41
+  m_MipMap: 0
+  m_GenerateMips: 1
+  m_SRGB: 0
+  m_UseDynamicScale: 0
+  m_BindMS: 0
+  m_EnableCompatibleFormat: 1
+  m_EnableRandomWrite: 1
+  m_TextureSettings:
+    serializedVersion: 2
+    m_FilterMode: 1
+    m_Aniso: 1
+    m_MipBias: 0
+    m_WrapU: 1
+    m_WrapV: 1
+    m_WrapW: 1
+  m_Dimension: 3
+  m_VolumeDepth: 128
+  m_ShadowSamplingMode: 2
 --- !u!1 &927855520
 GameObject:
   m_ObjectHideFlags: 0
@@ -638,3 +951,4 @@ SceneRoots:
   - {fileID: 561548876}
   - {fileID: 847268491}
   - {fileID: 480652244}
+  - {fileID: 197077824}

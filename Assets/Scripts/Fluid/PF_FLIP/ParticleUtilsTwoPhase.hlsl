@@ -11,6 +11,8 @@
 StructuredBuffer<float4> _ParticleRenderingBuffer;
 
 float _Radius;
+float _ParticleRenderScale;
+float _ShowAir;
 float _NearClipPlane;
 float _FarClipPlane;
 
@@ -63,12 +65,12 @@ static const float4 quad_mesh_vertices[4] = {
 [maxvertexcount(4)]
 void Geometry(point v2g p[1], inout TriangleStream<g2f> stream)
 {
-    const float3 world_space_sphere_center_pos = p[0].particle_data.xyz;
+    const float3 world_space_sphere_center_pos = p[0].particle_data.xyz * _ParticleRenderScale;
 
     // w carries speed with a phase sign in two-phase sims: positive =
     // water, negative = air. Air particles draw at half radius.
     const bool is_air = p[0].particle_data.w < 0;
-    if (is_air) return;
+    if (is_air && _ShowAir < 0.5) return;
     const float sphere_radius = is_air ? _Radius * 0.5 : _Radius;
 
     const float3 world_space_camera_pos = _WorldSpaceCameraPos;

@@ -1,0 +1,556 @@
+#pragma use_dxc
+#pragma kernel PackedClear
+#pragma kernel PackedPackPressure
+#pragma kernel PackedPackRhs
+#pragma kernel PackedPackCoef
+#pragma kernel PackedUnpack
+#pragma kernel PackedRelaxRed
+#pragma kernel PackedRelaxBlack
+#pragma kernel PackedL1Clear
+#pragma kernel PackedL1PackPressure
+#pragma kernel PackedL1PackRhs
+#pragma kernel PackedL1PackCoef
+#pragma kernel PackedL1Unpack
+#pragma kernel PackedL1RelaxRed
+#pragma kernel PackedL1RelaxBlack
+
+// ===========================================================================
+// Packed red/black smoothers for the multires block solver, split out of
+// MultiresMatrix3DGPU.compute so the block levels and the packed levels each
+// have their own shader / kernel set. Level 0 uses 16^3 blocks (512 words per
+// block), level 1 uses 8^3 blocks (64 words per block); the two sets never
+// share a smoothing kernel and have no per-level branch inside a kernel.
+// ===========================================================================
+int _GridW;
+int _BaseWidth;
+int _PackedSlots;
+int _PackedW;
+int _PackedColor;
+float _PackedOmega;
+
+StructuredBuffer<int> _SlotOfBlock;   // block grid index -> packed slot or -1
+StructuredBuffer<int> _BlockOfSlot;   // slot -> block grid index
+StructuredBuffer<int> _CellBaseOfSlot;
+// Everything stays FLOAT: the multires grid already cuts the bandwidth, and
+// matching the cell kernels' precision matters more than halving these words
+// (half coefficients cost ~2-4 extra PCG iterations in the packed operator).
+RWStructuredBuffer<float4> _PackedRedP;
+RWStructuredBuffer<float4> _PackedBlackP;
+RWStructuredBuffer<float4> _PackedB;
+RWStructuredBuffer<float4> _PackedC;
+RWStructuredBuffer<float4> _PackedOwnP;
+StructuredBuffer<float4> _PackedOppP;
+
+// Non-packed block data: coarser neighbours (and, at level 1, finer ones)
+// still live in the cell buffers, so the two-phase coefficients are preserved.
+StructuredBuffer<int2> _Info;
+StructuredBuffer<float4> _Coef;
+RWStructuredBuffer<float> _X;
+RWStructuredBuffer<float> _B;
+
+uint I3(uint x, uint y, uint z, uint w) { return x + w * (y + w * z); }
+float FaceC(float4 c, uint axis) { return axis == 0 ? c.y : (axis == 1 ? c.z : c.w); }
+
+// ===========================================================================
+// Packed level-0 smoother (MGPCG_Packed style, 16^3 blocks).
+//   pressure: red/black float4 words, 4 same-colour cells per word
+//   rhs:      one float4 buffer, [color*W + word]
+//   coefs:    three float4 planes per colour (-x/-y/-z), [color*3W + axis*W + word]
+// The level-0 blocks' same-level neighbours live in the packed buffers; the
+// coarser neighbours (level 1/2 blocks in the same level-0 storage) are read
+// from the cell _X/_Coef buffers, so the two-phase coefficients are preserved.
+// ===========================================================================
+// Level-0 face coefficients only take a handful of values: 0 (no face),
+// water-water = 1, air-air = 1000, water-air ~= 2, plus the same three
+// scaled by 2/3 on a cross-level face. Six faces fit in 6x3 bits of one
+// uint per cell, so the packed coefficient buffer is one uint4 per 4 cells
+// instead of three float4 planes, and a +face coefficient no longer needs
+// a neighbour coefficient read (it is in the cell's own code word).
+float4 _CoefLutA; // codes 0..3
+float4 _CoefLutB; // codes 4..6 (w unused)
+RWStructuredBuffer<uint> _CoefMismatch; // classification failures (should be 0)
+
+float CodeValue(uint code)
+{
+    return code < 4u ? _CoefLutA[(int)code] : _CoefLutB[(int)(code - 4u)];
+}
+
+uint ClassifyCoef(float k)
+{
+    uint best = 0u;
+    float bestErr = abs(k - _CoefLutA.x);
+    [unroll]
+    for (int i = 1; i < 4; i++)
+    {
+        float e = abs(k - _CoefLutA[i]);
+        if (e < bestErr) { bestErr = e; best = (uint)i; }
+    }
+    [unroll]
+    for (int i = 0; i < 3; i++)
+    {
+        float e = abs(k - _CoefLutB[i]);
+        if (e < bestErr) { bestErr = e; best = 4u + (uint)i; }
+    }
+    // Mixed cross-level patches are excluded by the layout; flag any value
+    // that is not one of the table entries instead of silently rounding.
+    if (bestErr > 0.01f * max(1.0f, abs(k)))
+        InterlockedAdd(_CoefMismatch[0], 1u);
+    return best;
+}
+
+uint PackedWord(int slot, uint xhalf, int ly, int lz)
+{
+    return (uint)slot * 512u + xhalf + 2u * uint(ly + 16 * lz);
+}
+
+int3 PackedCell(int3 block, uint xhalf, int ly, int lz, uint color, int lane)
+{
+    int parity = (int(color) ^ ly ^ lz) & 1;
+    return block * 16 + int3(int(xhalf) * 8 + parity + 2 * lane, ly, lz);
+}
+
+uint PackedCellIdx(int slot, int3 cell)
+{
+    int3 l = cell & 15;
+    return (uint)_CellBaseOfSlot[slot] + I3((uint)l.x, (uint)l.y, (uint)l.z, 16u);
+}
+
+void PackedDecode(uint3 gid, uint gi, out int slot, out int3 block,
+                  out uint localWord, out uint xhalf, out int ly, out int lz)
+{
+    uint chunk = gid.x & 7u;
+    slot = (int)(gid.x >> 3u);
+    localWord = chunk * 64u + gi;
+    xhalf = localWord & 1u;
+    ly = (int)((localWord >> 1) & 15u);
+    lz = (int)(localWord >> 5);
+    int bi = _BlockOfSlot[slot];
+    block = int3(bi % _GridW, (bi / _GridW) % _GridW, bi / (_GridW * _GridW));
+}
+
+[numthreads(64, 1, 1)]
+void PackedClear(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; uint localWord, xhalf; int ly, lz;
+    PackedDecode(gid, gi, slot, block, localWord, xhalf, ly, lz);
+    uint word = (uint)slot * 512u + localWord;
+    _PackedRedP[word] = float4(0, 0, 0, 0);
+    _PackedBlackP[word] = float4(0, 0, 0, 0);
+}
+
+[numthreads(64, 1, 1)]
+void PackedPackPressure(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; uint localWord, xhalf; int ly, lz;
+    PackedDecode(gid, gi, slot, block, localWord, xhalf, ly, lz);
+    uint color = (uint)_PackedColor;
+    float4 v;
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+        v[lane] = _X[PackedCellIdx(slot, PackedCell(block, xhalf, ly, lz, color, lane))];
+    uint word = (uint)slot * 512u + localWord;
+    if (color == 0u) _PackedRedP[word] = v;
+    else _PackedBlackP[word] = v;
+}
+
+[numthreads(64, 1, 1)]
+void PackedPackRhs(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; uint localWord, xhalf; int ly, lz;
+    PackedDecode(gid, gi, slot, block, localWord, xhalf, ly, lz);
+    uint color = (uint)_PackedColor;
+    float4 v;
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+        v[lane] = _B[PackedCellIdx(slot, PackedCell(block, xhalf, ly, lz, color, lane))];
+    uint word = (uint)slot * 512u + localWord;
+    _PackedB[color * (uint)_PackedW + word] = v;
+}
+
+// Positive-side face coefficient of `cell` along +axis, as +k (0 = no face).
+// Same neighbour rules as PackedFace: same-level slot cells are read from the
+// cell coefficient buffer, coarser blocks fold to their coarse cell.
+float PackedFaceCoef(int3 cell, uint axis)
+{
+    int3 nc = cell;
+    nc[axis] += 1;
+    int3 nb = nc >> 4;
+    if (nb.x < 0 || nb.y < 0 || nb.z < 0 ||
+        nb.x >= _GridW || nb.y >= _GridW || nb.z >= _GridW)
+        return 0.0f;
+
+    int bi = nb.x + _GridW * (nb.y + _GridW * nb.z);
+    int slot = _SlotOfBlock[bi];
+    if (slot >= 0)
+        return -FaceC(_Coef[PackedCellIdx(slot, nc)], axis);
+
+    int2 info = _Info[bi];
+    int nL = info.x;
+    int width = _BaseWidth >> nL;
+    int3 lo = (cell & 15) >> nL;
+    lo[axis] = 0;
+    uint ci = (uint)info.y + I3((uint)lo.x, (uint)lo.y, (uint)lo.z, (uint)width);
+    return -FaceC(_Coef[ci], axis);
+}
+
+[numthreads(64, 1, 1)]
+void PackedPackCoef(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; uint localWord, xhalf; int ly, lz;
+    PackedDecode(gid, gi, slot, block, localWord, xhalf, ly, lz);
+    uint color = (uint)_PackedColor;
+
+    uint4 codes = uint4(0u, 0u, 0u, 0u);
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+    {
+        int3 cell = PackedCell(block, xhalf, ly, lz, color, lane);
+        float4 own = _Coef[PackedCellIdx(slot, cell)]; // stored negative faces
+        uint c0 = ClassifyCoef(-own.y);
+        uint c1 = ClassifyCoef(-own.z);
+        uint c2 = ClassifyCoef(-own.w);
+        uint p0 = ClassifyCoef(PackedFaceCoef(cell, 0u));
+        uint p1 = ClassifyCoef(PackedFaceCoef(cell, 1u));
+        uint p2 = ClassifyCoef(PackedFaceCoef(cell, 2u));
+        codes[lane] = c0 | (c1 << 3) | (c2 << 6) | (p0 << 9) | (p1 << 12) | (p2 << 15);
+    }
+
+    uint word = (uint)slot * 512u + localWord;
+    _PackedC[color * (uint)_PackedW + word] = asfloat(codes);
+}
+
+[numthreads(64, 1, 1)]
+void PackedUnpack(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; uint localWord, xhalf; int ly, lz;
+    PackedDecode(gid, gi, slot, block, localWord, xhalf, ly, lz);
+    uint color = (uint)_PackedColor;
+    uint word = (uint)slot * 512u + localWord;
+    float4 v = color == 0u ? _PackedRedP[word] : _PackedBlackP[word];
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+        _X[PackedCellIdx(slot, PackedCell(block, xhalf, ly, lz, color, lane))] = v[lane];
+}
+
+// Neighbour value for a face. The coefficient is not read here any more: it
+// lives in the cell's packed 6-face code. Coarser neighbours fall back to the
+// cell value buffer.
+float PackedFaceValue(int3 cell, uint color, uint axis, int dir)
+{
+    int3 nc = cell;
+    nc[axis] += dir;
+    int3 nb = nc >> 4;
+    if (nb.x < 0 || nb.y < 0 || nb.z < 0 ||
+        nb.x >= _GridW || nb.y >= _GridW || nb.z >= _GridW)
+        return 0.0f;
+
+    int bi = nb.x + _GridW * (nb.y + _GridW * nb.z);
+    int slot = _SlotOfBlock[bi];
+    if (slot >= 0)
+    {
+        int3 l = nc & 15;
+        uint xhalf = (uint)(l.x >> 3);
+        uint word = PackedWord(slot, xhalf, l.y, l.z);
+        uint lane = (uint)((l.x & 7) >> 1);
+        return _PackedOppP[word][lane];
+    }
+
+    int2 info = _Info[bi];
+    int nL = info.x;
+    int width = _BaseWidth >> nL;
+    int3 lo = (cell & 15) >> nL;
+    lo[axis] = dir > 0 ? 0 : width - 1;
+    uint ci = (uint)info.y + I3((uint)lo.x, (uint)lo.y, (uint)lo.z, (uint)width);
+    return _X[ci];
+}
+
+void PackedRelaxWord(int slot, int3 block, uint localWord, uint xhalf, int ly, int lz, uint color)
+{
+    uint word = (uint)slot * 512u + localWord;
+    uint W = (uint)_PackedW;
+    float4 ownP = _PackedOwnP[word];
+    float4 rhs = _PackedB[color * W + word];
+    uint4 codes = asuint(_PackedC[color * W + word]);
+
+    float s[4] = { 0, 0, 0, 0 };
+    float fs[4] = { 0, 0, 0, 0 };
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+    {
+        int3 cell = PackedCell(block, xhalf, ly, lz, color, lane);
+        uint code = codes[lane];
+        [unroll]
+        for (int axis = 0; axis < 3; axis++)
+        {
+            float kNeg = CodeValue((code >> (3u * (uint)axis)) & 7u);
+            s[lane] -= kNeg * PackedFaceValue(cell, color, (uint)axis, -1);
+            fs[lane] -= kNeg;
+
+            float kPos = CodeValue((code >> (9u + 3u * (uint)axis)) & 7u);
+            s[lane] -= kPos * PackedFaceValue(cell, color, (uint)axis, 1);
+            fs[lane] -= kPos;
+        }
+    }
+
+    float4 outP = ownP;
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+    {
+        float diag = -fs[lane];
+        if (abs(diag) < 1e-6f) continue;
+        outP[lane] = lerp(ownP[lane], (rhs[lane] - s[lane]) / diag, _PackedOmega);
+    }
+    _PackedOwnP[word] = outP;
+}
+
+[numthreads(64, 1, 1)]
+void PackedRelaxRed(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; uint localWord, xhalf; int ly, lz;
+    PackedDecode(gid, gi, slot, block, localWord, xhalf, ly, lz);
+    PackedRelaxWord(slot, block, localWord, xhalf, ly, lz, 0u);
+}
+
+[numthreads(64, 1, 1)]
+void PackedRelaxBlack(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; uint localWord, xhalf; int ly, lz;
+    PackedDecode(gid, gi, slot, block, localWord, xhalf, ly, lz);
+    PackedRelaxWord(slot, block, localWord, xhalf, ly, lz, 1u);
+}
+
+// ===========================================================================
+// Level-1 packed smoother: 8^3 blocks, one word per (y,z) row, four cells
+// along x. Deliberately SEPARATE kernels from level 0 (16^3 layout); there is
+// no per-level branch inside a smoother kernel. Uniform levels 2+ keep the old
+// per-cell relaxation.
+// ===========================================================================
+uint PackedL1Word(int slot, int ly, int lz)
+{
+    return (uint)slot * 64u + (uint)(ly + 8 * lz);
+}
+
+int3 PackedL1Cell(int3 block, int ly, int lz, uint color, int lane)
+{
+    int parity = (int(color) ^ ly ^ lz) & 1;
+    return block * 8 + int3(parity + 2 * lane, ly, lz);
+}
+
+uint PackedL1CellIdx(int slot, int3 cell)
+{
+    int3 l = cell & 7;
+    return (uint)_CellBaseOfSlot[slot] + I3((uint)l.x, (uint)l.y, (uint)l.z, 8u);
+}
+
+void PackedL1Decode(uint3 gid, uint gi, out int slot, out int3 block, out int ly, out int lz)
+{
+    slot = (int)gid.x;
+    int localWord = (int)gi; // 64 words per 8^3 block, 64 threads
+    ly = localWord & 7;
+    lz = localWord >> 3;
+    int bi = _BlockOfSlot[slot];
+    block = int3(bi % _GridW, (bi / _GridW) % _GridW, bi / (_GridW * _GridW));
+}
+
+[numthreads(64, 1, 1)]
+void PackedL1Clear(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; int ly, lz;
+    PackedL1Decode(gid, gi, slot, block, ly, lz);
+    uint word = (uint)slot * 64u + (uint)(ly + 8 * lz);
+    _PackedRedP[word] = float4(0, 0, 0, 0);
+    _PackedBlackP[word] = float4(0, 0, 0, 0);
+}
+
+[numthreads(64, 1, 1)]
+void PackedL1PackPressure(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; int ly, lz;
+    PackedL1Decode(gid, gi, slot, block, ly, lz);
+    uint color = (uint)_PackedColor;
+    float4 v;
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+        v[lane] = _X[PackedL1CellIdx(slot, PackedL1Cell(block, ly, lz, color, lane))];
+    uint word = (uint)slot * 64u + (uint)(ly + 8 * lz);
+    if (color == 0u) _PackedRedP[word] = v;
+    else _PackedBlackP[word] = v;
+}
+
+[numthreads(64, 1, 1)]
+void PackedL1PackRhs(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; int ly, lz;
+    PackedL1Decode(gid, gi, slot, block, ly, lz);
+    uint color = (uint)_PackedColor;
+    float4 v;
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+        v[lane] = _B[PackedL1CellIdx(slot, PackedL1Cell(block, ly, lz, color, lane))];
+    uint word = (uint)slot * 64u + (uint)(ly + 8 * lz);
+    _PackedB[color * (uint)_PackedW + word] = v;
+}
+
+[numthreads(64, 1, 1)]
+void PackedL1PackCoef(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; int ly, lz;
+    PackedL1Decode(gid, gi, slot, block, ly, lz);
+    uint color = (uint)_PackedColor;
+    float4 ac[4];
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+        ac[lane] = _Coef[PackedL1CellIdx(slot, PackedL1Cell(block, ly, lz, color, lane))];
+
+    // Three negative-face planes only (diagonal is rebuilt in relax).
+    float4 p1 = float4(ac[0].y, ac[1].y, ac[2].y, ac[3].y);
+    float4 p2 = float4(ac[0].z, ac[1].z, ac[2].z, ac[3].z);
+    float4 p3 = float4(ac[0].w, ac[1].w, ac[2].w, ac[3].w);
+    uint W = (uint)_PackedW;
+    uint word = (uint)slot * 64u + (uint)(ly + 8 * lz);
+    uint baseIdx = color * 3u * W + word;
+    _PackedC[baseIdx] = p1;
+    _PackedC[baseIdx + W] = p2;
+    _PackedC[baseIdx + 2u * W] = p3;
+}
+
+[numthreads(64, 1, 1)]
+void PackedL1Unpack(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; int ly, lz;
+    PackedL1Decode(gid, gi, slot, block, ly, lz);
+    uint color = (uint)_PackedColor;
+    uint word = (uint)slot * 64u + (uint)(ly + 8 * lz);
+    float4 v = color == 0u ? _PackedRedP[word] : _PackedBlackP[word];
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+        _X[PackedL1CellIdx(slot, PackedL1Cell(block, ly, lz, color, lane))] = v[lane];
+}
+
+// diagW is the weight this face carries in the diagonal: 4 toward a finer
+// block (one coarse cell faces four fine cells), 1 otherwise. The stored
+// _Coef.x diagonal was built with the same weights.
+void PackedL1Face(int3 cell, uint color, uint axis, int dir,
+                  out float value, out float coef, out float diagW)
+{
+    value = 0.0f; coef = 0.0f; diagW = 0.0f;
+    int3 nc = cell;
+    nc[axis] += dir;
+    int3 nb = nc >> 3;
+    if (nb.x < 0 || nb.y < 0 || nb.z < 0 ||
+        nb.x >= _GridW || nb.y >= _GridW || nb.z >= _GridW)
+        return;
+
+    int bi = nb.x + _GridW * (nb.y + _GridW * nb.z);
+    int slot = _SlotOfBlock[bi];
+    if (slot >= 0)
+    {
+        int3 l = nc & 7;
+        uint word = PackedL1Word(slot, l.y, l.z);
+        uint lane = (uint)((l.x & 7) >> 1);
+        value = _PackedOppP[word][lane];
+        coef = _PackedC[(1u - color) * 3u * (uint)_PackedW +
+                        axis * (uint)_PackedW + word][lane];
+        diagW = 1.0f;
+    }
+    else
+    {
+        int2 info = _Info[bi];
+        int nL = info.x;
+        int width = _BaseWidth >> nL;
+        if (nL == 0)
+        {
+            // Finer (level-0) neighbour: this level-1 cell faces four fine
+            // cells; value is their sum (same convention as NeighborVal's
+            // finer branch), coef is the first fine cell's -axis entry and is
+            // only applied for dir>0.
+            int3 lo = (cell & 7) << 1;
+            int c1 = axis == 0 ? lo.y : lo.x;
+            int c2 = axis == 0 ? lo.z : (axis == 1 ? lo.z : lo.y);
+            int f = dir > 0 ? 0 : width - 1;
+            float s = 0.0f;
+            uint first = 0u;
+            for (int v = 0; v < 2; v++)
+            for (int u = 0; u < 2; u++)
+            {
+                int3 q;
+                if (axis == 0) q = int3(f, c1 + u, c2 + v);
+                else if (axis == 1) q = int3(c1 + u, f, c2 + v);
+                else q = int3(c1 + u, c2 + v, f);
+                uint ci = (uint)info.y + I3((uint)q.x, (uint)q.y, (uint)q.z, (uint)width);
+                if (u == 0 && v == 0) first = ci;
+                s += _X[ci];
+            }
+            value = s;
+            coef = FaceC(_Coef[first], axis);
+            diagW = 4.0f;
+        }
+        else
+        {
+            int shift = nL - 1; // level-1 local -> level-nL local (2:1 per level)
+            int3 lo = (cell & 7) >> shift;
+            lo[axis] = dir > 0 ? 0 : width - 1;
+            uint ci = (uint)info.y + I3((uint)lo.x, (uint)lo.y, (uint)lo.z, (uint)width);
+            value = _X[ci];
+            coef = FaceC(_Coef[ci], axis);
+            diagW = 1.0f;
+        }
+    }
+}
+
+void PackedL1RelaxWord(int slot, int3 block, int ly, int lz, uint color)
+{
+    uint word = PackedL1Word(slot, ly, lz);
+    uint W = (uint)_PackedW;
+    float4 ownP = _PackedOwnP[word];
+    float4 rhs = _PackedB[color * W + word];
+
+    float s[4] = { 0, 0, 0, 0 };
+    float fs[4] = { 0, 0, 0, 0 };
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+    {
+        int3 cell = PackedL1Cell(block, ly, lz, color, lane);
+        [unroll]
+        for (int axis = 0; axis < 3; axis++)
+        {
+            float own = _PackedC[color * 3u * W + (uint)axis * W + word][lane];
+
+            float vn, kn, wn;
+            PackedL1Face(cell, color, (uint)axis, -1, vn, kn, wn);
+            s[lane] += own * vn;
+            fs[lane] += wn * own;
+
+            float vp, kp, wp;
+            PackedL1Face(cell, color, (uint)axis, 1, vp, kp, wp);
+            s[lane] += kp * vp;
+            fs[lane] += wp * kp;
+        }
+    }
+
+    float4 outP = ownP;
+    [unroll]
+    for (int lane = 0; lane < 4; lane++)
+    {
+        float diag = -fs[lane];
+        if (abs(diag) < 1e-6f) continue;
+        outP[lane] = lerp(ownP[lane], (rhs[lane] - s[lane]) / diag, _PackedOmega);
+    }
+    _PackedOwnP[word] = outP;
+}
+
+[numthreads(64, 1, 1)]
+void PackedL1RelaxRed(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; int ly, lz;
+    PackedL1Decode(gid, gi, slot, block, ly, lz);
+    PackedL1RelaxWord(slot, block, ly, lz, 0u);
+}
+
+[numthreads(64, 1, 1)]
+void PackedL1RelaxBlack(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int slot; int3 block; int ly, lz;
+    PackedL1Decode(gid, gi, slot, block, ly, lz);
+    PackedL1RelaxWord(slot, block, ly, lz, 1u);
+}

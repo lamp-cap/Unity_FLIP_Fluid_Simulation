@@ -41,19 +41,26 @@ inline uint3 MortonD3Decode(uint code)
 
 inline bool IsActive(float x) { return abs(x) > 1e-5f; }
 
-inline float NeighborSum(uint3 coord, float4 ac)
+// The operator diagonal is ALWAYS rebuilt from the six stored face
+// coefficients instead of trusting .x: the half-float store rounds toward
+// zero, so a stored diagonal can be weaker than the face sum, which turns
+// the graph Laplacian indefinite along interface modes — exactly where the
+// 1000:1 two-phase solve stalls. This costs no extra memory traffic since
+// the stencil already reads these faces.
+inline float NeighborSum(uint3 coord, float4 ac, out float diag)
 {
     float sum = 0;
     float4 ar = coord.x < _size.x - 1 ? _coefficients[coord + uint3(1, 0, 0)] : float4(0,0,0,0);
     float4 au = coord.y < _size.y - 1 ? _coefficients[coord + uint3(0, 1, 0)] : float4(0,0,0,0);
     float4 af = coord.z < _size.z - 1 ? _coefficients[coord + uint3(0, 0, 1)] : float4(0,0,0,0);
+    diag = -(ac.y + ac.z + ac.w + ar.y + au.z + af.w);
     sum += IsActive(ac.y) ? ac.y * _x[coord - uint3(1, 0, 0)]: 0;
     sum += IsActive(ac.z) ? ac.z * _x[coord - uint3(0, 1, 0)]: 0;
     sum += IsActive(ac.w) ? ac.w * _x[coord - uint3(0, 0, 1)]: 0;
     sum += IsActive(ar.y) ? ar.y * _x[coord + uint3(1, 0, 0)]: 0;
     sum += IsActive(au.z) ? au.z * _x[coord + uint3(0, 1, 0)]: 0;
     sum += IsActive(af.w) ? af.w * _x[coord + uint3(0, 0, 1)]: 0;
-            
+
     return sum;
 }
 
@@ -67,8 +74,10 @@ void RedBlackGaussianSeidel(uint i, uint3 blockBase, uint color)
         
         float4 ac = _coefficients[coord];
 
-        if (abs(ac.x) > 1e-5f)
-            _x[coord] = lerp(_x[coord], (_h2 * _b[coord] - NeighborSum(coord, ac)) / ac.x, _Omega);
+        float diag;
+        float sum = NeighborSum(coord, ac, diag);
+        if (IsActive(diag))
+            _x[coord] = lerp(_x[coord], (_h2 * _b[coord] - sum) / diag, _Omega);
     }
 }
 
@@ -117,9 +126,11 @@ inline float NeighborSum(Texture3D<float> x, Texture3D<float4> a,uint3 coord, fl
     sum += IsActive(ar.y) ? ar.y * x[coord + uint3(1, 0, 0)]: 0;
     sum += IsActive(au.z) ? au.z * x[coord + uint3(0, 1, 0)]: 0;
     sum += IsActive(af.w) ? af.w * x[coord + uint3(0, 0, 1)]: 0;
-    
-    ace = ac.x * x[coord];
-            
+
+    // Rebuild the diagonal from the stored faces (see the other overload).
+    const float diag = -(ac.y + ac.z + ac.w + ar.y + au.z + af.w);
+    ace = diag * x[coord];
+
     return sum;
 }
 
@@ -159,6 +170,9 @@ void Restrict (uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)
         }
 
         _rc[coordC] = rCoarse * 0.125f;
+        // The diagonal is rebuilt from the stored faces by every kernel, so
+        // this value is only used for active-cell tests; no half-ulp bump
+        // (that would add real stiffness at the interface coupling scale).
         _ac[coordC] = aCoarse * 0.125f;
         _ecW[coordC] = 0;
     }
@@ -207,7 +221,7 @@ inline float ReadSharedX(int3 c)
 // caller issues the barrier, so control flow stays group-uniform there.
 void SymmetricSmoothSweep(uint3 id, float4 a0, float4 a1, float b, uint colour)
 {
-    if (((id.x ^ id.y ^ id.z) & 1) != colour || !IsActive(a0.x))
+    if (((id.x ^ id.y ^ id.z) & 1) != colour)
         return;
 
     const int3 c = (int3)id;
@@ -219,7 +233,11 @@ void SymmetricSmoothSweep(uint3 id, float4 a0, float4 a1, float b, uint colour)
     sum += IsActive(a1.z) ? a1.z * ReadSharedX(c + int3(0, 1, 0)) : 0;
     sum += IsActive(a1.w) ? a1.w * ReadSharedX(c + int3(0, 0, 1)) : 0;
 
-    g_x[id.x][id.y][id.z] = (_h2 * b - sum) / a0.x;
+    // Diagonal from the stored faces, not from the half-stored .x.
+    const float diag = -(a0.y + a0.z + a0.w + a1.y + a1.z + a1.w);
+    if (!IsActive(diag))
+        return;
+    g_x[id.x][id.y][id.z] = (_h2 * b - sum) / diag;
 }
 
 [numthreads(SS_DIM_X, SS_DIM_Y, SS_DIM_Z)]

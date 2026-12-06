@@ -1,0 +1,71 @@
+#pragma use_dxc
+#pragma target 6.0
+#pragma kernel AdvectParticles
+#pragma kernel AdvectProjectedParticles
+
+#include "AdaptiveBand3D_Transfer.hlsl"
+
+float3 TraceParticleRK2(float3 pos, inout bool covered)
+{
+    float3 k1 = SampleFineVelocity(pos, covered);
+    if (!all(isfinite(k1))) return k1;
+    float3 mid = pos + 0.5 * _DeltaTime * k1;
+    float3 k2 = SampleFineVelocity(mid, covered);
+    if (!all(isfinite(k2))) return k2;
+    return clamp(pos + _DeltaTime * k2, 0.01 * _CellSize, (_GridSize - 0.01) * _CellSize);
+}
+
+uint2 PackAdvectedPosition(float3 pos, uint2 original)
+{
+    return EncodePositionWithFlags(pos, UnpackPhase(original.y), UnpackBallistic(original.y));
+}
+
+[numthreads(GROUP_THREADS_X, 1, 1)]
+void AdvectParticles(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _CounterR[0]) return;
+    Particle p = _ParticlesW[id.x];
+    bool covered = true;
+    float3 pos = TraceParticleRK2(DecodePosition(p.packedPosition), covered);
+    if (!covered || !all(isfinite(pos)))
+    {
+        InterlockedAdd(_DropStats[2], 1);
+        return;
+    }
+    p.packedPosition = PackAdvectedPosition(pos, p.packedPosition);
+    _ParticlesW[id.x] = p;
+    // Report the actual quantised position that the next sort will see.
+    uint y = asuint(DecodePosition(p.packedPosition).y);
+    InterlockedMin(_DropStats[3], y);
+    InterlockedMax(_DropStats[4], y);
+}
+
+// Count successes, stencil misses and invalid samples, then record the
+// largest displacement before and after packing the position.
+RWStructuredBuffer<uint> _ParticleAdvectionStats;
+int _AdvectionStatsOffset;
+
+[numthreads(GROUP_THREADS_X, 1, 1)]
+void AdvectProjectedParticles(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _CounterR[0]) return;
+    Particle p = _ParticlesW[id.x];
+    float3 start = DecodePosition(p.packedPosition);
+    bool covered = true;
+    float3 end = TraceParticleRK2(start, covered);
+    if (!covered)
+    {
+        InterlockedAdd(_ParticleAdvectionStats[_AdvectionStatsOffset + 1], 1);
+        return;
+    }
+    if (!all(isfinite(end)))
+    {
+        InterlockedAdd(_ParticleAdvectionStats[_AdvectionStatsOffset + 2], 1);
+        return;
+    }
+    p.packedPosition = PackAdvectedPosition(end, p.packedPosition);
+    _ParticlesW[id.x] = p;
+    InterlockedAdd(_ParticleAdvectionStats[_AdvectionStatsOffset + 0], 1);
+    InterlockedMax(_ParticleAdvectionStats[_AdvectionStatsOffset + 3], asuint(length(end - start)));
+    InterlockedMax(_ParticleAdvectionStats[_AdvectionStatsOffset + 4], asuint(length(DecodePosition(p.packedPosition) - start)));
+}

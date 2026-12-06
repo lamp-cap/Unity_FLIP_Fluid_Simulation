@@ -254,7 +254,11 @@ void PackedRelax(int3 block, uint localWord, uint xhalf, int ly, int lz, uint co
     uint word = PackedBlockLinear(block) * 512u + localWord;
     uint W = uint(_PackedWordCount);
 
-    float4 diag = PackOwnC(word, 0u, color);
+    // The diagonal is rebuilt from the six stored faces below (plane 0 of the
+    // packed coefficients is no longer read): the half store can leave .x
+    // weaker than the face sum, which makes the operator indefinite along the
+    // interface modes at high density contrast.
+    float4 faceSum = 0.0f;
     float4 sum = 0.0f;
 
     // -x / +x. Within a row the lane shifts mirror the 8-wide logic; the
@@ -295,6 +299,7 @@ void PackedRelax(int3 block, uint localWord, uint xhalf, int ly, int lz, uint co
             plusC = float4(oppC.y, oppC.z, oppC.w, k);
         }
         sum = ownC * minusP + plusC * plusP;
+        faceSum += ownC + plusC;
     }
 
     // -y / +y
@@ -307,7 +312,9 @@ void PackedRelax(int3 block, uint localWord, uint xhalf, int ly, int lz, uint co
             plusP = UnpackHalf4(_SmoothOppP[w]);
             plusC = PackOppC(w, 2u, color);
         }
-        sum += PackOwnC(word, 2u, color) * minusP + plusC * plusP;
+        float4 ownY = PackOwnC(word, 2u, color);
+        sum += ownY * minusP + plusC * plusP;
+        faceSum += ownY + plusC;
     }
 
     // -z / +z
@@ -320,9 +327,12 @@ void PackedRelax(int3 block, uint localWord, uint xhalf, int ly, int lz, uint co
             plusP = UnpackHalf4(_SmoothOppP[w]);
             plusC = PackOppC(w, 3u, color);
         }
-        sum += PackOwnC(word, 3u, color) * minusP + plusC * plusP;
+        float4 ownZ = PackOwnC(word, 3u, color);
+        sum += ownZ * minusP + plusC * plusP;
+        faceSum += ownZ + plusC;
     }
 
+    const float4 diag = -faceSum;
     float4 ownP = UnpackHalf4(_SmoothOwnP[word]);
     float4 rhs = UnpackHalf4(_SmoothB[color * W + word]);
     float4 outP = ownP;

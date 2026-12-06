@@ -1,0 +1,95 @@
+#pragma use_dxc
+#pragma target 6.0
+#pragma kernel G2P
+#pragma kernel ProjectedPIC
+#pragma kernel CheckInterfaceCoverage
+
+#include "AdaptiveBand3D_Transfer.hlsl"
+
+float _DropSpeed;
+Texture3D<uint> _GridPhaseR;
+
+// The bucket scatter's conservative footprint is [-1,+2] on its staggered
+// axis. Check the enclosing box, which also covers the trilinear G2P taps.
+// A 4^3 box cannot span more than two blocks per axis (block width >= 8).
+bool SplatStencilIsFine(int3 cell)
+{
+    int3 lo = max(cell - 1, 0);
+    int3 hi = min(cell + 2, _GridSize - 1);
+    [unroll]
+    for (int z = 0; z < 2; z++)
+    [unroll]
+    for (int y = 0; y < 2; y++)
+    [unroll]
+    for (int x = 0; x < 2; x++)
+    {
+        int3 corner = int3(x ? hi.x : lo.x, y ? hi.y : lo.y, z ? hi.z : lo.z);
+        if (FineBlockInfo(corner).x != 0) return false;
+    }
+    return true;
+}
+
+[numthreads(GROUP_THREADS_X, 1, 1)]
+void G2P(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _CounterR[0]) return;
+    Particle particle = _ParticlesW[id.x];
+    float3 pos = DecodePosition(particle.packedPosition);
+    bool covered = true;
+    float3 v = SampleFineVelocity(pos, covered);
+    if (!covered || !SplatStencilIsFine(PositionCoord(particle.packedPosition)))
+        InterlockedAdd(_DropStats[0], 1);
+
+    float error = length(v - float3(0, -_DropSpeed, 0));
+    InterlockedMax(_DropStats[1], isfinite(error) ? asuint(error) : 0x7f800000u);
+    // Pure PIC makes a failed transfer observable even if all incoming
+    // particles have the prescribed velocity. Keep packedPosition intact.
+    particle.packedVelocity = EncodeVelocity(v);
+    _ParticlesW[id.x] = particle;
+}
+
+// Single-step projection diagnostics: written particles, stencil misses,
+// nonfinite samples, and max speed as decoded from the written particle.
+RWStructuredBuffer<uint> _ProjectedPICStats;
+
+[numthreads(GROUP_THREADS_X, 1, 1)]
+void ProjectedPIC(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _CounterR[0]) return;
+    Particle particle = _ParticlesW[id.x];
+    bool covered = true;
+    float3 v = SampleFineVelocity(DecodePosition(particle.packedPosition), covered);
+    if (!covered)
+    {
+        InterlockedAdd(_ProjectedPICStats[1], 1);
+        return;
+    }
+    float speed = length(v);
+    if (!isfinite(speed))
+    {
+        InterlockedAdd(_ProjectedPICStats[2], 1);
+        return;
+    }
+
+    particle.packedVelocity = EncodeVelocity(v);
+    _ParticlesW[id.x] = particle;
+    InterlockedAdd(_ProjectedPICStats[0], 1);
+    InterlockedMax(_ProjectedPICStats[3], asuint(length(DecodeVelocity(particle.packedVelocity))));
+}
+
+[numthreads(GROUP_THREADS_D3)]
+void CheckInterfaceCoverage(uint3 id : SV_DispatchThreadID)
+{
+    uint phase = CellIsWater(_GridPhaseR[id]);
+    [unroll]
+    for (int axis = 0; axis < 3; axis++)
+    {
+        int3 n = id;
+        n[axis]++;
+        if (n[axis] >= _GridSize[axis]) continue;
+        if (phase == CellIsWater(_GridPhaseR[n])) continue;
+        InterlockedAdd(_DropStats[5], 1);
+        if (FineBlockInfo(id).x != 0 || FineBlockInfo(n).x != 0)
+            InterlockedAdd(_DropStats[6], 1);
+    }
+}

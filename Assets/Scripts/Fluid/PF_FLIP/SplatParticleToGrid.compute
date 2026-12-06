@@ -6,8 +6,11 @@
 #pragma kernel BlockRange
 #pragma kernel ClearGridWeight
 #pragma kernel P2GBucket
+#pragma kernel P2GBucketFullStencil FULL_VELOCITY_STENCIL
 #pragma kernel P2GDensityBucket
 #pragma kernel Normalize
+#pragma kernel NormalizeFineBlocks
+#pragma kernel NormalizeFineBlocksWithCoverage WRITE_FINE_COVERAGE
 #pragma kernel AddForce
 
 float4 _Gravity;
@@ -161,9 +164,11 @@ void FlushVelocityTile(int3 coordMin, uint gi)
         int3 localCoord = VelLocalCoord(idx);
         int3 globalCoord = coordMin + localCoord;
         if (any(globalCoord < 0) || any(globalCoord >= _GridSize)) continue;
+#ifndef FULL_VELOCITY_STENCIL
         float sdf = _GridSDFR[globalCoord];
         if (sdf > Band1 || sdf < -Band2)
             continue;
+#endif
 
         int globalIdx = Morton3DEncode(globalCoord);
         bool interior = all(localCoord >= 3) && all(localCoord <= 7);
@@ -326,8 +331,7 @@ void ScatterBucketVelocity(int3 cellGlobal, int3 coordMin)
     ScatterBucketAxis(range, localCoord, 2);
 }
 
-[numthreads(SPLAT_SIZE, 1, 1)]
-void P2GBucket(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+void SplatVelocityBucket(uint3 gid, uint gi)
 {
     for (int c = gi; c < VEL_CELLS * VEL_PLANES; c += SPLAT_SIZE)
         g_dataSum[c] = 0;
@@ -356,6 +360,20 @@ void P2GBucket(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 
     if (range.x >= range.y) return;
     FlushVelocityTile(coordMin, gi);
+}
+
+[numthreads(SPLAT_SIZE, 1, 1)]
+void P2GBucket(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    SplatVelocityBucket(gid, gi);
+}
+
+// MSBG uses its own block coverage and normalisation. Keep all in-domain
+// taps so the outermost particles can participate in a constant-field test.
+[numthreads(SPLAT_SIZE, 1, 1)]
+void P2GBucketFullStencil(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    SplatVelocityBucket(gid, gi);
 }
 
 // ============================================================
@@ -470,6 +488,40 @@ void Normalize(uint3 id : SV_DispatchThreadID)
     // must not lose the semi-Lagrangian state GridAdvection left there
     _VelocityOldW[id] = float4(weights.xyz > 1e-4f ? velocity / weights.xyz : _VelocityOldW[id].xyz, weights.w);
 }
+// The adaptive-band test consumes the same Morton accumulators, but keeps
+// only the normalised velocities of L0 cells, in block-local x-fastest order.
+StructuredBuffer<int2> _GridInfos;
+RWStructuredBuffer<float3> _FineVelocityW;
+RWStructuredBuffer<uint> _FineCoverageW;
+int _GridW;
+int _BlockW;
+
+void NormalizePackedFine(uint3 id)
+{
+    uint3 block = id / (uint)_BlockW;
+    int2 info = _GridInfos[block.x + _GridW * (block.y + _GridW * block.z)];
+    if (info.x != 0) return;
+
+    uint3 local = id - block * (uint)_BlockW;
+    uint cell = info.y + local.x + _BlockW * (local.y + _BlockW * local.z);
+    uint i = Morton3DEncode(id);
+    float3 w = float3(_WeightsSumR[i + 3 * _NumCells],
+                      _WeightsSumR[i + 4 * _NumCells],
+                      _WeightsSumR[i + 5 * _NumCells]);
+    float3 v = float3(_WeightsSumR[i], _WeightsSumR[i + _NumCells], _WeightsSumR[i + 2 * _NumCells]);
+    _FineVelocityW[cell] = v * (SCALER / VSCALER) / max(w, 1.0);
+#ifdef WRITE_FINE_COVERAGE
+    // A computed zero velocity is valid; test the scatter weight instead.
+    _FineCoverageW[cell] = (w.x > 0 ? 1u : 0u) | (w.y > 0 ? 2u : 0u) | (w.z > 0 ? 4u : 0u);
+#endif
+}
+
+[numthreads(GROUP_THREADS_D3)]
+void NormalizeFineBlocks(uint3 id : SV_DispatchThreadID) { NormalizePackedFine(id); }
+
+[numthreads(GROUP_THREADS_D3)]
+void NormalizeFineBlocksWithCoverage(uint3 id : SV_DispatchThreadID) { NormalizePackedFine(id); }
+
 float3 _RayOrigin;
 float3 _RayDirection;
 float4 _MouseForceParameter; // xyz: force  w: range

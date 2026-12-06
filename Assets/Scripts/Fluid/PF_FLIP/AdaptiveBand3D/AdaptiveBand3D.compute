@@ -1,0 +1,123 @@
+#pragma use_dxc
+#pragma target 6.0
+
+#include "../PF_FlipUtils.hlsl"
+
+#pragma kernel LevelFromBand
+#pragma kernel RingLevels
+#pragma kernel InitDropVelocity
+#pragma kernel BuildFineBlockInfo
+#pragma kernel ClearVelocity
+
+// ---------------------------------------------------------------------------
+// L0 covers the SDF band and its stencil halo. L1 is its 26-neighbour
+// ring; everything else stays at restLevel.
+// ---------------------------------------------------------------------------
+Texture3D<float> _SDF;
+StructuredBuffer<int> _LevelsR;
+RWStructuredBuffer<int> _Levels;
+int _BlockW;
+int _GridW;
+float _Band;
+int _RestLevel;
+int _StencilHalo;
+
+[numthreads(64, 1, 1)]
+void LevelFromBand(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int blocks = _GridW * _GridW * _GridW;
+    int b = (int)(gid.x * 64u + gi);
+    if (b >= blocks) return;
+
+    int bx = b % _GridW;
+    int by = (b / _GridW) % _GridW;
+    int bz = b / (_GridW * _GridW);
+
+    int3 origin = int3(bx, by, bz) * _BlockW;
+    int3 lo = max(origin - _StencilHalo, 0);
+    int3 hi = min(origin + _BlockW + _StencilHalo, _GridW * _BlockW);
+    bool band = false;
+    for (int z = lo.z; z < hi.z && !band; z++)
+    for (int y = lo.y; y < hi.y && !band; y++)
+    for (int x = lo.x; x < hi.x; x++)
+    {
+        float sdf = _SDF[int3(x, y, z)];
+        if (abs(sdf) < _Band)
+        {
+            band = true;
+            break;
+        }
+    }
+    _Levels[b] = band ? 0 : _RestLevel;
+}
+
+// Read the previous pass's snapshot so the ring never reads a buffer that
+// another group is updating in the same dispatch.
+[numthreads(64, 1, 1)]
+void RingLevels(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    int blocks = _GridW * _GridW * _GridW;
+    int b = (int)(gid.x * 64u + gi);
+    if (b >= blocks) return;
+    int level = _LevelsR[b];
+    if (level == 0)
+    {
+        _Levels[b] = 0;
+        return;
+    }
+
+    int bx = b % _GridW;
+    int by = (b / _GridW) % _GridW;
+    int bz = b / (_GridW * _GridW);
+
+    bool near = false;
+    for (int dz = -1; dz <= 1 && !near; dz++)
+    for (int dy = -1; dy <= 1 && !near; dy++)
+    for (int dx = -1; dx <= 1 && !near; dx++)
+    {
+        int nx = bx + dx, ny = by + dy, nz = bz + dz;
+        if (nx < 0 || ny < 0 || nz < 0 || nx >= _GridW || ny >= _GridW || nz >= _GridW) continue;
+        if (_LevelsR[nx + _GridW * (ny + _GridW * nz)] == 0) near = true;
+    }
+    _Levels[b] = near ? 1 : level;
+}
+
+RWStructuredBuffer<Particle> _ParticlesW;
+StructuredBuffer<uint> _CounterR;
+float _DropSpeed;
+
+RWTexture3D<float4> _VelocityW;
+
+[numthreads(GROUP_THREADS_D3)]
+void ClearVelocity(uint3 id : SV_DispatchThreadID)
+{
+    _VelocityW[id] = 0;
+}
+
+[numthreads(GROUP_THREADS_X, 1, 1)]
+void InitDropVelocity(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _CounterR[0]) return;
+    Particle p = _ParticlesW[id.x];
+    p.packedVelocity = EncodeVelocity(float3(0, -_DropSpeed, 0));
+    _ParticlesW[id.x] = p;
+}
+
+// The transfer test stores only L0 velocities. Offsets are x-fastest,
+// matching the solver's block order. At the default scale there are 512
+// blocks, so a single thread can build the table without a readback.
+RWStructuredBuffer<int2> _GridInfosW;
+
+[numthreads(1, 1, 1)]
+void BuildFineBlockInfo()
+{
+    int blocks = _GridW * _GridW * _GridW;
+    int cellsPerBlock = _BlockW * _BlockW * _BlockW;
+    int offset = 0;
+    for (int b = 0; b < blocks; b++)
+    {
+        int level = _LevelsR[b];
+        _GridInfosW[b] = int2(level, offset);
+        if (level == 0) offset += cellsPerBlock;
+    }
+}
